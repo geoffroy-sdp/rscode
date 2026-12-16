@@ -179,9 +179,7 @@ pub fn event_chord(keystroke: &gpui::Keystroke) -> Chord {
     }
     let Some(mapper) = current() else { return fallback };
     let Some(event) = crate::keyboard_layout::current_key_event() else { return fallback };
-    let chord = mapper.resolve_keyboard_event(event, Some(fallback.key), false);
-    let key = mapper.key_code_of(&chord).unwrap_or(fallback.key);
-    Chord { ctrl: chord.ctrl, shift: chord.shift, alt: chord.alt, meta: chord.meta, key, scan_code: Some(chord.scan_code) }
+    mapper.event_chord(event, fallback)
 }
 
 /// The event's key code as Electron reads it on Windows, the virtual key: GPUI names the character the key types, which
@@ -441,6 +439,13 @@ impl KeyboardMapper {
         }
         let alt_gr = self.map_alt_gr_to_ctrl_alt && alt_graph;
         ScanCodeChord { ctrl: ctrl || alt_gr, shift, alt: alt || alt_gr, meta, scan_code: code }
+    }
+
+    /// The scan code chord of a key down, standing for the key code it types first, else for `fallback`'s.
+    pub(crate) fn event_chord(&self, event: KeyEvent, fallback: Chord) -> Chord {
+        let chord = self.resolve_keyboard_event(event, Some(fallback.key), false);
+        let key = self.key_code_of(&chord).unwrap_or(fallback.key);
+        Chord { ctrl: chord.ctrl, shift: chord.shift, alt: chord.alt, meta: chord.meta, key, scan_code: Some(chord.scan_code) }
     }
 
     /// The key code a scan code combo types first (`lookupScanCodeCombo`), else its immutable one.
