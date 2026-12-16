@@ -125,23 +125,33 @@ pub fn install_windows(mapper: Option<WindowsKeyboardMapper>) {
     *CURRENT_WINDOWS.write().expect("the keyboard mapper lock is never poisoned") = mapper.map(Arc::new);
 }
 
-/// The layout info and settings the installed mapper was made for.
-static INSTALLED_FOR: Mutex<Option<(Value, bool, bool)>> = Mutex::new(None);
+/// The layout info and settings the installed mapper was made for, then its key map and that map's `keymap_id`.
+static INSTALLED_FOR: Mutex<Option<((Value, bool, bool), Value, usize)>> = Mutex::new(None);
 
 /// Installs the mapper of the current input source unless the installed one was made for it with the same
 /// settings; returns whether it changed.
 pub fn refresh(dispatch_key_code: bool, map_alt_gr_to_ctrl_alt: bool) -> bool {
     let signature = (crate::keyboard_layout::current_layout_info(), dispatch_key_code, map_alt_gr_to_ctrl_alt);
     let mut installed_for = INSTALLED_FOR.lock().expect("the keyboard mapper lock is never poisoned");
-    if installed_for.as_ref() == Some(&signature) {
+    let keymap_id = crate::keyboard_layout::keymap_id();
+    let same_signature = installed_for.as_ref().is_some_and(|(installed, ..)| *installed == signature);
+    if same_signature && installed_for.as_ref().is_some_and(|(.., id)| *id == keymap_id) {
         return false;
     }
     let raw_mapping = crate::keyboard_layout::current_raw_mapping();
+    // The first key down brings GPUI's keymap, most often the one read from the X server at startup.
+    if same_signature
+        && let Some((_, installed, id)) = installed_for.as_mut()
+        && *installed == raw_mapping
+    {
+        *id = keymap_id;
+        return false;
+    }
     match OS {
         Os::Windows => install_windows((!dispatch_key_code).then(|| WindowsKeyboardMapper::new(signature.0["name"] == "00000409", &raw_mapping, map_alt_gr_to_ctrl_alt))),
         _ => install(for_layout(&signature.0, &raw_mapping, dispatch_key_code, map_alt_gr_to_ctrl_alt)),
     }
-    *installed_for = Some(signature);
+    *installed_for = Some((signature, raw_mapping, keymap_id));
     true
 }
 

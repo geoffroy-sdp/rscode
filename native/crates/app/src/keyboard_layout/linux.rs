@@ -25,6 +25,12 @@ pub fn xkb_key_code(dom_code: &str) -> Option<u32> {
     XKB_KEY_CODES.iter().find(|(code, _)| code.eq_ignore_ascii_case(dom_code)).map(|(_, key_code)| *key_code)
 }
 
+/// Tells two keymaps apart that the X server names the same; 0 before the first key down. `current_layout_info` keeps
+/// the keymap it read, so no later one takes its address.
+pub fn keymap_id() -> usize {
+    gpui_platform_linux::active_keyboard().map_or(0, |(keymap, _)| keymap.get_raw_ptr() as usize)
+}
+
 /// The X server's layout info, with GPUI's group once a key went down. Read again only after the keymap or the group
 /// changes, as every key down asks.
 pub fn current_layout_info() -> Value {
@@ -41,8 +47,6 @@ pub fn current_layout_info() -> Value {
         }
         let mut info = x_layout_info();
         info["group"] = group.into();
-        // Tells two keymaps apart that the X server names the same.
-        info["name"] = keymap.layout_get_name(group).into();
         *read = Some((keymap, group, info.clone()));
         info
     })
@@ -239,6 +243,7 @@ mod tests {
         assert_eq!(ctrl_press(&us, "KeyA", "a"), binding(&us, "ctrl+a"));
         gpui_platform_linux::set_active_keyboard(&state("us,fr", 1));
         assert_ne!(current_layout_info(), us_info, "the mapper is made again");
+        assert!(us_info.get("name").is_none(), "the layout info keeps native-keymap's fields");
         let fr = active_mapper();
         assert_eq!(ctrl_press(&fr, "KeyQ", "a").as_deref(), Some("ctrl+[KeyQ]"));
         assert_eq!(ctrl_press(&fr, "KeyQ", "a"), binding(&fr, "ctrl+a"));
