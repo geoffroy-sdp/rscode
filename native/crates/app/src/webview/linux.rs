@@ -616,6 +616,20 @@ fn gdk_state(modifiers: gpui::Modifiers) -> u32 {
 
 /// The GDK key value of `keystroke`: the character it types unless a command modifier is held, else its key's.
 fn gdk_keyval(keystroke: &Keystroke) -> Option<u32> {
+    // GPUI names the keypad's operators by their keysym less `kp_` (platform.rs `keystroke_from_xkb`): their own key
+    // values, which type the same character and give the page the keypad's `code` and `keyCode` (PDF.js zooms on
+    // Ctrl and the keypad's +, rscode#1218).
+    let keypad = match keystroke.key.as_str() {
+        "add" => Some("KP_Add"),
+        "subtract" => Some("KP_Subtract"),
+        "multiply" => Some("KP_Multiply"),
+        "divide" => Some("KP_Divide"),
+        "decimal" => Some("KP_Decimal"),
+        _ => None,
+    };
+    if let Some(name) = keypad {
+        return keyval_from_name(name);
+    }
     let modifiers = keystroke.modifiers;
     let command = modifiers.control || modifiers.alt || modifiers.platform;
     let mut chars = keystroke.key_char.as_deref().filter(|_| !command).unwrap_or(&keystroke.key).chars();
@@ -1147,6 +1161,19 @@ mod tests {
     use gtk::gdk;
 
     use super::{GdkPointer, OffscreenState, Pointer, ProxyAuth, authorize_proxy_client, gdk_pointer, is_own_connection, proxied_host, proxy_credentials, read_image, unpremultiply_bgra};
+
+    /// The keypad's operators press their own GDK keys, with or without Ctrl; other keys as before.
+    #[test]
+    fn keypad_operators_press_their_own_gdk_keys() {
+        fn keyval(text: &'static str) -> Option<u32> {
+            super::gdk_keyval(&gpui::Keystroke::parse(text).unwrap())
+        }
+        let name = |name: &str| super::keyval_from_name(name).unwrap();
+        assert_eq!(keyval("ctrl-add"), Some(name("KP_Add")));
+        assert_eq!(keyval("subtract"), Some(name("KP_Subtract")));
+        assert_eq!(keyval("ctrl-="), Some(name("equal")));
+        assert_eq!(keyval("ctrl--"), Some(name("minus")));
+    }
 
     #[test]
     fn unpremultiply_matches_the_division_for_every_alpha_and_channel() {
