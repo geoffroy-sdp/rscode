@@ -1140,8 +1140,9 @@ const GPUI_LINES_PER_NOTCH: f64 = 3.;
 
 /// The smooth delta GDK would have given the view for a GPUI wheel event: GDK counts notches down and right, one per
 /// detent (XI2 valuator steps, Wayland `value120 / 120`), where GPUI counts three lines per notch. Sent as GPUI's
-/// lines, a notch scrolled 120 pixels instead of WebKitGTK's 40 and zoomed PDF.js four steps on Ctrl (rscode#1218).
-/// A touchpad's pixels: WebKitGTK scrolls 40 pixels per unit.
+/// lines, a notch reached the page as three units, about 222 pixels of `deltaY` where WebKitGTK gives a page 74 to 81
+/// for its own notch, and Ctrl+wheel zoomed PDF.js about nine times per notch (rscode#1218). A touchpad's pixels go as
+/// before, 40 to a unit.
 fn gdk_scroll_delta(delta: ScrollDelta) -> (f64, f64) {
     match delta {
         ScrollDelta::Lines(lines) | ScrollDelta::Pages(lines) => (-f64::from(lines.x) / GPUI_LINES_PER_NOTCH, -f64::from(lines.y) / GPUI_LINES_PER_NOTCH),
@@ -1158,7 +1159,7 @@ mod tests {
 
     use super::{GdkPointer, OffscreenState, Pointer, ProxyAuth, authorize_proxy_client, gdk_pointer, is_own_connection, proxied_host, proxy_credentials, read_image, unpremultiply_bgra};
 
-    /// One GPUI wheel notch (three lines) is one GDK notch, which WebKitGTK scrolls 40 pixels and PDF.js zooms one step.
+    /// One GPUI wheel notch (three lines) is one GDK notch, which WebKitGTK scrolls about 76 pixels.
     #[test]
     fn a_wheel_notch_reaches_the_view_as_one_gdk_notch() {
         use gpui::{ScrollDelta, point, px};
