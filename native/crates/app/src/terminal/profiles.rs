@@ -23,7 +23,7 @@ pub struct Profile {
 }
 
 /// `detectAvailableUnixProfiles`: the shells of /etc/shells (named by basename, `name (2)` for the second
-/// with that name), then `terminal.integrated.profiles.osx` over them; each kept only if its path exists.
+/// with that name), then `terminal.integrated.profiles.<platform>` over them; each kept only if its path exists.
 pub fn detect(configured: &Value, shells_file: &str, env_path: Option<&str>) -> Vec<Profile> {
     let mut entries: Vec<(String, Value)> = Vec::new();
     let mut counts: HashMap<String, usize> = HashMap::new();
@@ -65,9 +65,20 @@ fn apply_config_profiles(entries: &mut Vec<(String, Value)>, configured: &Value)
     }
 }
 
-/// The setting `name` of this platform: `terminal.integrated.<name>.windows` on Windows, else `.osx`.
+/// The setting `name` of this platform: `terminal.integrated.<name>.windows`, `.osx` or `.linux` (terminal.ts
+/// `TerminalSettingPrefix` with the platform key). Linux read `.osx` and ignored its own settings (rscode#1280).
 pub fn setting(name: &str) -> String {
-    format!("terminal.integrated.{name}.{}", if cfg!(windows) { "windows" } else { "osx" })
+    format!("terminal.integrated.{name}.{}", platform_key())
+}
+
+fn platform_key() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "osx"
+    } else {
+        "linux"
+    }
 }
 
 /// `detectAvailableWindowsProfiles`: PowerShell, Windows PowerShell, Git Bash, Command Prompt, Cygwin, MSYS2 and
@@ -348,7 +359,7 @@ pub fn find_executable(name: &str, env_path: Option<&str>) -> Option<PathBuf> {
     None
 }
 
-/// `getDefaultProfile`: the configured `terminal.integrated.defaultProfile.osx` if it names a configured profile,
+/// `getDefaultProfile`: the configured `terminal.integrated.defaultProfile.<platform>` if it names a configured profile,
 /// else the profile of the system shell ($SHELL), else a generated one that launches a zsh or bash as a login
 /// shell (`_getUnresolvedFallbackDefaultProfile`).
 pub fn default_profile(profiles: &[Profile], default_name: Option<&str>, system_shell: &str) -> Profile {
@@ -416,6 +427,15 @@ pub(crate) fn login_shell() -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// terminal.ts: each platform reads its own `terminal.integrated.*` settings; Linux read macOS's (rscode#1280).
+    #[test]
+    fn terminal_settings_are_the_platform_s_own() {
+        let expected = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "osx" } else { "linux" };
+        for name in ["profiles", "defaultProfile", "automationProfile", "env"] {
+            assert_eq!(setting(name), format!("terminal.integrated.{name}.{expected}"));
+        }
+    }
 
     // macOS only: a container's user may have no passwd entry.
     #[cfg(target_os = "macos")]
