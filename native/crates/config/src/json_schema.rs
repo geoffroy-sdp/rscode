@@ -53,11 +53,11 @@ pub fn referenced_schema(registry: &Registry, uri: &str) -> Option<String> {
 fn add_platform_argv_flags(schema: &mut Value, _registry: &Registry) {
     let properties = &mut schema["properties"];
     if cfg!(target_os = "linux") {
-        properties["force-renderer-accessibility"] = serde_json::json!({ "type": "boolean", "description": "Forces the renderer to be accessible. ONLY change this if you are using a screen reader on Linux. On other platforms the renderer will automatically be accessible. This flag is automatically set if you have editor.accessibilitySupport: on." });
-        properties["password-store"] = serde_json::json!({ "type": "string", "description": "Configures the backend used to store secrets on Linux. This argument is ignored on Windows & macOS." });
+        properties["force-renderer-accessibility"] = json!({ "type": "boolean", "description": "Forces the renderer to be accessible. ONLY change this if you are using a screen reader on Linux. On other platforms the renderer will automatically be accessible. This flag is automatically set if you have editor.accessibilitySupport: on." });
+        properties["password-store"] = json!({ "type": "string", "description": "Configures the backend used to store secrets on Linux. This argument is ignored on Windows & macOS." });
     }
     if cfg!(windows) {
-        properties["enable-rdp-display-tracking"] = serde_json::json!({ "type": "boolean", "description": "Ensures that maximized windows gets restored to correct display during RDP reconnection." });
+        properties["enable-rdp-display-tracking"] = json!({ "type": "boolean", "description": "Ensures that maximized windows gets restored to correct display during RDP reconnection." });
     }
 }
 
