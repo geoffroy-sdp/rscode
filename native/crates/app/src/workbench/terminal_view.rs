@@ -199,7 +199,7 @@ pub enum ProfilePick {
 }
 
 impl ProfilePick {
-    /// `profileName`: what `terminal.integrated.defaultProfile.osx` names the profile by.
+    /// `profileName`: what `terminal.integrated.defaultProfile.<platform>` names the profile by.
     fn name(&self) -> &str {
         match self {
             ProfilePick::Shell(profile) => &profile.name,
@@ -999,7 +999,7 @@ impl Workbench {
     }
 
     /// terminalProfileService.ts `contributedProfiles`: `contributes.terminal.profiles` with a string icon or none
-    /// (`hasValidTerminalIcon`), without the titles `terminal.integrated.profiles.osx` sets to null or a profile of
+    /// (`hasValidTerminalIcon`), without the titles `terminal.integrated.profiles.<platform>` sets to null or a profile of
     /// the user's takes.
     pub(super) fn contributed_terminal_profiles(&self) -> Vec<ContributedProfile> {
         let configured = self.setting(&profiles::setting("profiles"));
@@ -1023,7 +1023,7 @@ impl Workbench {
         contributed
     }
 
-    /// `getContributedDefaultProfile`: the contributed profile `terminal.integrated.defaultProfile.osx` names.
+    /// `getContributedDefaultProfile`: the contributed profile `terminal.integrated.defaultProfile.<platform>` names.
     fn contributed_default_profile(&self) -> Option<ContributedProfile> {
         let default_name = self.setting(&profiles::setting("defaultProfile"));
         self.contributed_terminal_profiles().into_iter().find(|profile| default_name == profile.title.as_str())
@@ -1103,7 +1103,7 @@ impl Workbench {
         }
     }
 
-    /// `createTerminalEnvironment` with `terminal.integrated.env.osx`, then the launch's own variables.
+    /// `createTerminalEnvironment` with `terminal.integrated.env.<platform>`, then the launch's own variables.
     pub(super) fn terminal_environment(&self, launch_env: &HashMap<String, Option<String>>) -> HashMap<String, String> {
         let configured_env: HashMap<String, Option<String>> = match self.setting(&profiles::setting("env")) {
             Value::Object(map) => map.into_iter().map(|(key, value)| (key, value.as_str().map(str::to_owned))).collect(),
@@ -1402,7 +1402,7 @@ impl Workbench {
     }
 
     /// `TerminalProfileQuickpick.showAndGetResult`: configured profiles, then the contributed ones, then the detected
-    /// ones, each list with the profile `terminal.integrated.defaultProfile.osx` names first (`getDefaultProfileName`),
+    /// ones, each list with the profile `terminal.integrated.defaultProfile.<platform>` names first (`getDefaultProfileName`),
     /// then by name.
     fn show_terminal_profiles(&mut self, set_default: bool, in_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
         let default_name = self.setting(&profiles::setting("defaultProfile")).as_str().unwrap_or_default().to_owned();

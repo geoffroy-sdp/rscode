@@ -68,17 +68,8 @@ fn apply_config_profiles(entries: &mut Vec<(String, Value)>, configured: &Value)
 /// The setting `name` of this platform: `terminal.integrated.<name>.windows`, `.osx` or `.linux` (terminal.ts
 /// `TerminalSettingPrefix` with the platform key). Linux read `.osx` and ignored its own settings (rscode#1280).
 pub fn setting(name: &str) -> String {
-    format!("terminal.integrated.{name}.{}", platform_key())
-}
-
-fn platform_key() -> &'static str {
-    if cfg!(windows) {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "osx"
-    } else {
-        "linux"
-    }
+    let platform = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "osx" } else { "linux" };
+    format!("terminal.integrated.{name}.{platform}")
 }
 
 /// `detectAvailableWindowsProfiles`: PowerShell, Windows PowerShell, Git Bash, Command Prompt, Cygwin, MSYS2 and
@@ -431,9 +422,14 @@ mod tests {
     /// terminal.ts: each platform reads its own `terminal.integrated.*` settings; Linux read macOS's (rscode#1280).
     #[test]
     fn terminal_settings_are_the_platform_s_own() {
-        let expected = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "osx" } else { "linux" };
+        #[cfg(windows)]
+        const PLATFORM: &str = "windows";
+        #[cfg(target_os = "macos")]
+        const PLATFORM: &str = "osx";
+        #[cfg(not(any(windows, target_os = "macos")))]
+        const PLATFORM: &str = "linux";
         for name in ["profiles", "defaultProfile", "automationProfile", "env"] {
-            assert_eq!(setting(name), format!("terminal.integrated.{name}.{expected}"));
+            assert_eq!(setting(name), format!("terminal.integrated.{name}.{PLATFORM}"));
         }
     }
 
