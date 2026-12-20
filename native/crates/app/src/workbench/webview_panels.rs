@@ -108,6 +108,11 @@ pub(super) struct WebviewPanel {
     unavailable: bool,
 }
 
+/// mainThreadWebviewPanels.ts `webviewPanel.extensionUnavailable`.
+fn unavailable_webview_message(extension: &str) -> String {
+    crate::nls::localize_args("vs/workbench/api/browser/mainThreadWebviewPanels#webviewPanel.extensionUnavailable", "This view can't be restored because the extension that created it ('{0}') is not installed or enabled.", &[extension])
+}
+
 impl Workbench {
     pub(crate) fn handle_webview_request(&mut self, method: &str, args: &[Value], window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let arg = |index: usize| args.get(index).cloned().unwrap_or(Value::Null);
@@ -156,7 +161,12 @@ impl Workbench {
             }
             "$setOptions" => {
                 if let Some(panel) = self.webview_panel_mut(&handle) {
-                    panel.content_options = arg(1);
+                    let options = arg(1);
+                    // webviewElement.ts `contentOptions`: skip the reload when every content option is equal.
+                    if options == panel.content_options {
+                        return Outcome::done();
+                    }
+                    panel.content_options = options;
                     if let Some(webview) = &panel.webview {
                         webview.set_local_resource_roots(local_resource_roots(&panel.content_options));
                     }
@@ -183,7 +193,10 @@ impl Workbench {
     /// `$createWebviewPanel`: the panel opens pinned in the group of its view column and, unless `preserveFocus`,
     /// takes the focus.
     fn create_webview_panel(&mut self, args: &[Value], window: &mut Window, cx: &mut Context<Self>) {
-        let (extension, handle, view_type, init, show) = (&args[0], args[1].as_str().unwrap_or_default(), args[2].as_str().unwrap_or_default(), &args[3], &args[4]);
+        // A short call from an extension reaches upstream as undefined per field, not a crash, so read tolerantly (#816).
+        const NULL: Value = Value::Null;
+        let at = |index: usize| args.get(index).unwrap_or(&NULL);
+        let (extension, handle, view_type, init, show) = (at(0), at(1).as_str().unwrap_or_default(), at(2).as_str().unwrap_or_default(), at(3), at(4));
         // mainThreadWebviewPanels.ts opens the panel with `providedViewType: viewType`, the `providerId` of its resource:
         // an `editor/title` command gets that resource, and Claude Code opens another chat tab only when its path names
         // the view type (`claudeVSCodePanel`), refocusing the open one otherwise.
@@ -381,7 +394,7 @@ impl Workbench {
         // mainThreadWebviewPanels.ts (1.151.0, #352573): once the installed extensions are registered, a restored
         // panel whose view type has no reviver and whose extension does not run fails instead of waiting forever.
         if let Some(extension) = self.unavailable_webview_extension(&self.webview_panels.panels[index]) {
-            let message = format!("This view can't be restored because the extension that created it ('{extension}') is not installed or enabled.");
+            let message = unavailable_webview_message(&extension);
             let panel = &mut self.webview_panels.panels[index];
             panel.revive = false;
             panel.unavailable = true;
@@ -895,7 +908,11 @@ impl Workbench {
         let resource = &self.webview_panel(path)?.custom.as_ref()?.resource;
         let scheme = resource["scheme"].as_str()?;
         let has_provider = self.has_file_system_provider(scheme) || scheme == exthost::main_thread_files::DEBUG_MEMORY_SCHEME;
-        has_provider.then(|| (scheme.to_owned(), PathBuf::from(resource["path"].as_str().unwrap_or_default())))
+        has_provider.then(|| {
+            // uri.ts uriToFsPath turns file URI drive letters and UNC authorities into disk paths.
+            let path = if scheme == "file" { PathBuf::from(crate::uri::json_fs_path(resource)) } else { PathBuf::from(resource["path"].as_str().unwrap_or_default()) };
+            (scheme.to_owned(), path)
+        })
     }
 
     pub(super) fn webview_panel(&self, path: &Path) -> Option<&WebviewPanel> {

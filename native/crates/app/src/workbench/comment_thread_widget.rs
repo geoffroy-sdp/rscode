@@ -15,7 +15,7 @@ use super::comment_thread_floating::{Floating, FloatingHost};
 use super::comments::{INPUT_SCHEME, Thread};
 use super::hover::{HoverContent, HoverOptions};
 use super::peek_view::UI_FONT;
-use crate::editor::{OpenEditor, Position, Selection, column_x};
+use crate::editor::{OpenEditor, Position, Selection};
 use crate::menus::{MenuAction, MenuId, menu_actions};
 
 #[cfg(test)]
@@ -412,9 +412,11 @@ impl Workbench {
         let mut context = self.key_context(window);
         let reply = self.comment_form(controller, thread.handle, None);
         context.insert("commentIsEmpty".into(), json!(reply.is_none_or(|form| self.form_text(form).is_empty())));
-        let controller = self.comments.controllers.iter().find(|candidate| candidate.handle == controller);
-        if let Some(value) = controller.and_then(|controller| controller.context_value.as_ref()) {
-            context.insert("commentController".into(), json!(value));
+        // mainThreadComments.ts: MainThreadCommentController.contextValue returns the registered id.
+        if let Some(controller) = self.comments.controllers.iter().find(|candidate| candidate.handle == controller)
+            && !controller.id.is_empty()
+        {
+            context.insert("commentController".into(), json!(controller.id));
         }
         if let Some(value) = &thread.context_value {
             context.insert("commentThread".into(), json!(value));
@@ -513,10 +515,10 @@ impl Workbench {
         let state_color = self.comment_thread_state_color(thread);
         let state_styled = thread.state_styled_in.contains(&editor.model_id);
         let anchor = zone.anchor?;
-        let line = &editor.document().lines[anchor.line];
+        let line_len = editor.document().lines[anchor.line].chars().count();
         // zoneWidget.ts `show`: the arrow is not pretty at column 1 and moves to column 2.
-        let arrow_column = anchor.column.max(1).min(line.chars().count().max(1));
-        let arrow_x = content_left + column_x(line, arrow_column, editor.document().indentation.tab_size) * char_width - editor.scroll.left;
+        let arrow_column = anchor.column.max(1).min(line_len.max(1));
+        let arrow_x = content_left + editor.column_x_of(anchor.line, arrow_column) * char_width - editor.scroll.left;
         let arrow = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -588,7 +590,7 @@ impl Workbench {
         for action in menu_actions(&self.menus, MenuId::CommentThreadTitle, &context) {
             let MenuAction::Command { id, title, enabled: true, .. } = action else { continue };
             let marshalled = json!({ "$mid": 7, "commentControlHandle": controller, "commentThreadHandle": thread_handle });
-            actions.push(self.command_button(&id, title, vec![marshalled], icon_color, cx).ml(px(4.)).into_any_element());
+            actions.push(self.command_button(&id, title, vec![marshalled], icon_color, cx).debug_selector(move || format!("comment-thread-action-{id}")).ml(px(4.)).into_any_element());
         }
         let empty = thread.comments.is_empty();
         let collapse_icon = if empty { "trash" } else if floating { "close" } else { "chevron-up" };

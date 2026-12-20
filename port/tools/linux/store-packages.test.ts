@@ -3,7 +3,7 @@ import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fakeFolder, fakeVscodeSrc, stable } from './fixture.ts';
-import { displayVersion } from '../app-files.ts';
+import { displayVersion } from '../package/app-files.ts';
 
 const skip = ['snap', 'unsquashfs', 'flatpak', 'ostree'].some(tool => !Bun.which(tool));
 for (const insider of [false, true]) {
@@ -39,6 +39,7 @@ for (const insider of [false, true]) {
 			const desktop = await Bun.$`ostree --repo=${repo} cat ${ref} /files/share/applications/${id}.desktop`.text();
 			expect(desktop).toContain('Exec=rscode %F');
 			expect(desktop).toContain(`Icon=${id}`);
+			expect(desktop).toContain('MimeType=inode/directory;application/x-rscode-workspace;');
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
