@@ -391,7 +391,7 @@ impl Workbench {
             // A configuration no provided task matches goes to its type's providers to resolve (`resolveTask`).
             let unused: Vec<Task> = configured.iter().filter(|task| task.configures && task_type.as_deref().is_none_or(|wanted| task.definition["type"] == wanted) && !provided.iter().any(|provided| task.configures_task(provided))).cloned().collect();
             if !unused.is_empty() {
-                let Ok(resolves) = workbench.update(cx, |workbench, _| workbench.resolve_tasks(unused.clone())) else { return };
+                let Ok(resolves) = workbench.update(cx, |workbench, _| workbench.resolve_tasks(&unused)) else { return };
                 provided.extend(resolves.await);
                 let _ = workbench.update(cx, |workbench, _| {
                     for task in unused.iter().filter(|task| !provided.iter().any(|provided| task.configures_task(provided))) {
@@ -435,14 +435,11 @@ impl Workbench {
     /// `_getCustomTaskPromises`' `resolveTask` of each configuration no provided task matched: `$resolveTask` of the
     /// providers of its type, the first that answers giving the task it configures (`cppbuild` of the C/C++ extension,
     /// whose provider lists only the tasks of the active file, rscode#1280).
-    fn resolve_tasks(&self, configurations: Vec<Task>) -> impl std::future::Future<Output = Vec<Task>> + use<> {
+    fn resolve_tasks(&self, configurations: &[Task]) -> impl std::future::Future<Output = Vec<Task>> + use<> {
         let mut requests = Vec::new();
-        for configuration in &configurations {
+        for configuration in configurations {
             let task_type = configuration.definition["type"].as_str().unwrap_or_default();
-            let mut dto = configuration.to_dto();
-            if dto["name"].is_null() {
-                dto["name"] = json!("");
-            }
+            let dto = configuration.to_dto();
             let calls: Vec<_> = self.tasks.providers.iter().filter(|(_, provider_type)| provider_type.as_str() == task_type).map(|(handle, _)| self.host.call("ExtHostTask", "$resolveTask", vec![json!(handle), dto.clone()])).collect();
             requests.push((task_type.to_owned(), calls));
         }
@@ -472,7 +469,11 @@ impl Workbench {
         if let Some(object) = element.as_object_mut() {
             object.remove("_key");
         }
-        let element = serde_json::to_string_pretty(&element).unwrap_or_default().replace("  ", "    ");
+        // `JSON.stringify(element, undefined, 4)`: a 4-space indent that leaves the strings as written.
+        let mut out = Vec::new();
+        let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+        serde::Serialize::serialize(&element, &mut serde_json::Serializer::with_formatter(&mut out, formatter)).expect("a JSON value serializes");
+        let element = String::from_utf8(out).expect("JSON is UTF-8");
         let task_type = configuration.definition["type"].as_str().unwrap_or_default();
         self.log_task_error(&crate::nls::localize_args(
             "vs/workbench/contrib/tasks/browser/abstractTaskService#TaskService.noConfiguration",
