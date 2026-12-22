@@ -39,7 +39,24 @@ pub fn detect(configured: &Value, shells_file: &str, env_path: Option<&str>) -> 
         entries.push((name, json!({ "path": line, "isAutoDetected": true })));
     }
     apply_config_profiles(&mut entries, configured);
-    entries.into_iter().filter_map(|(name, value)| validate(name, &value, env_path)).collect()
+    let context = crate::variables::VariableContext { env: std::env::vars().collect(), home: std::env::home_dir(), ..Default::default() };
+    entries
+        .into_iter()
+        .filter_map(|(name, mut value)| {
+            value["path"] = json!(resolved_paths(&value["path"], &context)?);
+            validate(name, &value, env_path)
+        })
+        .collect()
+}
+
+/// `getValidatedProfile`'s `variableResolver` over a profile's path or paths; a path that does not resolve stays as written.
+fn resolved_paths(path: &Value, context: &crate::variables::VariableContext) -> Option<Vec<String>> {
+    let paths = match path {
+        Value::String(_) => std::slice::from_ref(path),
+        Value::Array(paths) => paths,
+        _ => return None,
+    };
+    Some(paths.iter().filter_map(Value::as_str).map(|path| crate::variables::resolve(path, context, &|_| None).unwrap_or_else(|_| path.to_owned())).collect())
 }
 
 /// `applyConfigProfilesToMap`: null or a profile without a path or source removes it; a new one keeps the old icon.
@@ -111,13 +128,8 @@ pub fn detect_windows(configured: &Value, env: &HashMap<String, String>, wsl_dis
             Some(_) => continue,
             None => {}
         }
-        let paths: Vec<Value> = match &value["path"] {
-            Value::String(path) => vec![json!(path)],
-            Value::Array(paths) => paths.clone(),
-            _ => continue,
-        };
-        let resolved: Vec<String> = paths.iter().filter_map(Value::as_str).map(|path| crate::variables::resolve(path, &context, &|_| None).unwrap_or_else(|_| path.to_owned())).collect();
-        value["path"] = json!(resolved);
+        let Some(paths) = resolved_paths(&value["path"], &context) else { continue };
+        value["path"] = json!(paths);
         let required = value["requiresPath"].as_str().or_else(|| value["requiresPath"]["path"].as_str());
         if required.is_some_and(|required| !Path::new(required).is_file()) {
             continue;
@@ -431,6 +443,16 @@ mod tests {
         for name in ["profiles", "defaultProfile", "automationProfile", "env"] {
             assert_eq!(setting(name), format!("terminal.integrated.{name}.{PLATFORM}"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_configured_path_resolves_its_variables() {
+        let home = std::env::home_dir().expect("a home directory");
+        let configured = json!({ "home": { "path": "${userHome}/../../bin/sh" }, "env": { "path": ["${env:RSCODE_NOT_SET}/sh", "${env:HOME}/../../bin/sh"] }, "gone": { "path": "${env:HOME}/no/such/shell" } });
+        let paths: Vec<_> = detect(&configured, "", None).into_iter().map(|profile| (profile.name, profile.path)).collect();
+        let expected = home.join("../../bin/sh");
+        assert_eq!(paths, [("home".to_owned(), expected.clone()), ("env".to_owned(), expected)]);
     }
 
     // macOS only: a container's user may have no passwd entry.

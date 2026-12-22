@@ -988,6 +988,20 @@ impl Workbench {
         profiles::default_profile(&profiles, default_name.as_str(), &profiles::system_shell(&env))
     }
 
+    /// `getDefaultProfile` with `allowAutomationShell`, a task's shell: the path and arguments of
+    /// `terminal.integrated.automationProfile.<platform>` (`_isValidAutomationProfile`: one with a path), else the default profile's.
+    pub(super) fn automation_shell(&self) -> (PathBuf, Vec<String>) {
+        let automation = self.setting(&profiles::setting("automationProfile"));
+        let automation = self.resolve_variables(&automation, None).unwrap_or(automation);
+        match automation["path"].as_str() {
+            Some(path) => (path.into(), automation["args"].as_array().into_iter().flatten().filter_map(|arg| arg.as_str().map(str::to_owned)).collect()),
+            None => {
+                let profile = self.default_terminal_profile();
+                (profile.path, profile.args)
+            }
+        }
+    }
+
     fn terminal_profiles(&self) -> Vec<Profile> {
         let configured = self.setting(&profiles::setting("profiles"));
         if cfg!(windows) {
