@@ -3,10 +3,11 @@
 use std::cell::{Cell, RefCell};
 
 use gpui::Modifiers;
-use xkbcommon::xkb::{Keymap, STATE_LAYOUT_EFFECTIVE, State};
+use xkbcommon::xkb::{Keymap, STATE_LAYOUT_EFFECTIVE, STATE_MODS_EFFECTIVE, State};
 
 thread_local! {
     static KEY_DOWN: Cell<Option<(u32, Modifiers)>> = const { Cell::new(None) };
+    static ALT_GRAPH: Cell<bool> = const { Cell::new(false) };
     static KEYBOARD: RefCell<Option<(Keymap, u32)>> = const { RefCell::new(None) };
 }
 
@@ -20,9 +21,15 @@ pub fn active_keyboard() -> Option<(Keymap, u32)> {
     KEYBOARD.with_borrow(Clone::clone)
 }
 
-/// Keeps the keymap and layout that `state` types with.
+/// Whether AltGr was held at this thread's last key down: `Modifiers` has no field for it. Chromium reads Mod5 too.
+pub fn alt_graph_down() -> bool {
+    ALT_GRAPH.get()
+}
+
+/// Keeps the keymap and layout that `state` types with, and its AltGr.
 pub fn set_active_keyboard(state: &State) {
     let layout = state.serialize_layout(STATE_LAYOUT_EFFECTIVE);
+    ALT_GRAPH.set(state.mod_name_is_active("Mod5", STATE_MODS_EFFECTIVE));
     KEYBOARD.set(Some((state.get_keymap(), layout)));
 }
 

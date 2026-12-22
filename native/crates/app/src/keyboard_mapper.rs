@@ -8,6 +8,7 @@ pub(crate) mod tests;
 pub mod windows;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::Value;
@@ -128,15 +129,19 @@ pub fn install_windows(mapper: Option<WindowsKeyboardMapper>) {
 /// The layout info and settings the installed mapper was made for, then its key map and that map's `keymap_id`.
 static INSTALLED_FOR: Mutex<Option<((Value, bool, bool), Value, usize)>> = Mutex::new(None);
 
+/// Counts the mappers `refresh` installed.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
 /// Installs the mapper of the current input source unless the installed one was made for it with the same
-/// settings; returns whether it changed.
-pub fn refresh(dispatch_key_code: bool, map_alt_gr_to_ctrl_alt: bool) -> bool {
+/// settings; returns the installed mapper's generation, which each window compares with the one its keybindings are
+/// resolved on.
+pub fn refresh(dispatch_key_code: bool, map_alt_gr_to_ctrl_alt: bool) -> u64 {
     let signature = (crate::keyboard_layout::current_layout_info(), dispatch_key_code, map_alt_gr_to_ctrl_alt);
     let mut installed_for = INSTALLED_FOR.lock().expect("the keyboard mapper lock is never poisoned");
     let keymap_id = crate::keyboard_layout::keymap_id();
     let same_signature = installed_for.as_ref().is_some_and(|(installed, ..)| *installed == signature);
     if same_signature && installed_for.as_ref().is_some_and(|(.., id)| *id == keymap_id) {
-        return false;
+        return GENERATION.load(Ordering::Relaxed);
     }
     let raw_mapping = crate::keyboard_layout::current_raw_mapping();
     // The first key down brings GPUI's keymap, most often the one read from the X server at startup.
@@ -145,14 +150,14 @@ pub fn refresh(dispatch_key_code: bool, map_alt_gr_to_ctrl_alt: bool) -> bool {
         && *installed == raw_mapping
     {
         *id = keymap_id;
-        return false;
+        return GENERATION.load(Ordering::Relaxed);
     }
     match OS {
         Os::Windows => install_windows((!dispatch_key_code).then(|| WindowsKeyboardMapper::new(signature.0["name"] == "00000409", &raw_mapping, map_alt_gr_to_ctrl_alt))),
         _ => install(for_layout(&signature.0, &raw_mapping, dispatch_key_code, map_alt_gr_to_ctrl_alt)),
     }
     *installed_for = Some((signature, raw_mapping, keymap_id));
-    true
+    GENERATION.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// nativeKeyboardLayout.ts `getKeyboardMapper` and `createKeyboardMapper`: key code dispatch (no mapper) when
@@ -189,7 +194,7 @@ pub fn event_chord(keystroke: &gpui::Keystroke) -> Chord {
     }
     let Some(mapper) = current() else { return fallback };
     let Some(event) = crate::keyboard_layout::current_key_event() else { return fallback };
-    mapper.event_chord(event, fallback)
+    mapper.event_chord(event, crate::keyboard_layout::alt_graph_down(), fallback)
 }
 
 /// The event's key code as Electron reads it on Windows, the virtual key: GPUI names the character the key types, which
@@ -452,8 +457,8 @@ impl KeyboardMapper {
     }
 
     /// The scan code chord of a key down, standing for the key code it types first, else for `fallback`'s.
-    pub(crate) fn event_chord(&self, event: KeyEvent, fallback: Chord) -> Chord {
-        let chord = self.resolve_keyboard_event(event, Some(fallback.key), false);
+    pub(crate) fn event_chord(&self, event: KeyEvent, alt_graph: bool, fallback: Chord) -> Chord {
+        let chord = self.resolve_keyboard_event(event, Some(fallback.key), alt_graph);
         let key = self.key_code_of(&chord).unwrap_or(fallback.key);
         Chord { ctrl: chord.ctrl, shift: chord.shift, alt: chord.alt, meta: chord.meta, key, scan_code: Some(chord.scan_code) }
     }
