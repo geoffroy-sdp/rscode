@@ -212,6 +212,7 @@ pub fn parse_tasks_json(config: &Value, folder: &Path, folder_uri: &Value, defin
             definition: identifier,
             execution: None,
             source,
+            workspace_folder: Some(folder.to_path_buf()),
             configures: true,
             ..common
         });

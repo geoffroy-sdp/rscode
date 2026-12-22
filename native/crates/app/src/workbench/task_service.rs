@@ -387,19 +387,25 @@ impl Workbench {
             let timeout = cx.background_executor().timer(std::time::Duration::from_secs(5));
             futures::future::select(join_all(activations), timeout).await;
             let Ok(requests) = workbench.update(cx, |workbench, _| workbench.provide_tasks(task_type.as_deref())) else { return };
-            let mut provided = requests.await;
+            let provided = requests.await;
             // A configuration no provided task matches goes to its type's providers to resolve (`resolveTask`).
             let unused: Vec<Task> = configured.iter().filter(|task| task.configures && task_type.as_deref().is_none_or(|wanted| task.definition["type"] == wanted) && !provided.iter().any(|provided| task.configures_task(provided))).cloned().collect();
+            let mut resolved = Vec::new();
             if !unused.is_empty() {
-                let Ok(resolves) = workbench.update(cx, |workbench, _| workbench.resolve_tasks(&unused)) else { return };
-                provided.extend(resolves.await);
+                let Ok(resolves) = workbench.update(cx, |workbench, _| workbench.resolve_tasks(unused)) else { return };
+                let answers = resolves.await;
                 let _ = workbench.update(cx, |workbench, _| {
-                    for task in unused.iter().filter(|task| !provided.iter().any(|provided| task.configures_task(provided))) {
-                        workbench.log_unresolved_task(task);
+                    for (configuration, task) in answers {
+                        match task {
+                            Some(task) => resolved.push(task),
+                            None => workbench.log_unresolved_task(&configuration),
+                        }
                     }
                 });
             }
-            let _ = reply.send(merge_tasks(configured, provided));
+            let mut tasks = merge_tasks(configured, provided);
+            tasks.extend(resolved);
+            let _ = reply.send(tasks);
         })
         .detach();
         receiver
@@ -431,33 +437,26 @@ impl Workbench {
         }
     }
 
-
     /// `_getCustomTaskPromises`' `resolveTask` of each configuration no provided task matched: `$resolveTask` of the
     /// providers of its type, the first that answers giving the task it configures (`cppbuild` of the C/C++ extension,
-    /// whose provider lists only the tasks of the active file, rscode#1280).
-    fn resolve_tasks(&self, configurations: &[Task]) -> impl std::future::Future<Output = Vec<Task>> + use<> {
+    /// whose provider lists only the tasks of the active file, rscode#1280). Each answer is in its configuration's
+    /// folder and takes that configuration's properties (`createCustomTask`): two folders may configure the same task.
+    fn resolve_tasks(&self, configurations: Vec<Task>) -> impl std::future::Future<Output = Vec<(Task, Option<Task>)>> + use<> {
         let mut requests = Vec::new();
         for configuration in configurations {
             let task_type = configuration.definition["type"].as_str().unwrap_or_default();
             let dto = configuration.to_dto();
             let calls: Vec<_> = self.tasks.providers.iter().filter(|(_, provider_type)| provider_type.as_str() == task_type).map(|(handle, _)| self.host.call("ExtHostTask", "$resolveTask", vec![json!(handle), dto.clone()])).collect();
-            requests.push((task_type.to_owned(), calls));
+            let definition = self.tasks.definition(task_type).cloned();
+            requests.push((configuration, definition, calls));
         }
-        let definitions = self.tasks.definitions.clone();
-        let folder = self.workspace().and_then(|workspace| workspace.folders.first()).and_then(|folder| folder.local_path()).map(Path::to_path_buf);
         async move {
             let mut resolved = Vec::new();
-            for (task_type, calls) in requests {
-                let definition = definitions.iter().find(|definition| definition.task_type == task_type);
-                for answer in join_all(calls).await {
-                    // A provider without the task, or one that throws, leaves it to the next (`Ignore errors`).
-                    if let Ok(Ok(dto)) = answer
-                        && let Some(task) = Task::from_dto(&dto, definition, folder.as_deref())
-                    {
-                        resolved.push(task);
-                        break;
-                    }
-                }
+            for (configuration, definition, calls) in requests {
+                // A provider without the task, or one that throws, leaves it to the next (`Ignore errors`).
+                let task = join_all(calls).await.into_iter().flatten().flatten().find_map(|dto| Task::from_dto(&dto, definition.as_ref(), configuration.workspace_folder.as_deref()).filter(|task| configuration.configures_task(task)));
+                let task = task.map(|task| task.customize(&configuration));
+                resolved.push((configuration, task));
             }
             resolved
         }
@@ -1173,11 +1172,15 @@ mod tests {
         let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
         let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
         let dir = std::env::temp_dir().join(format!("code-gpui-task-resolve-{}", std::process::id()));
-        let folder = dir.join("folder");
-        std::fs::create_dir_all(folder.join(".vscode")).unwrap();
-        let configuration = json!({ "type": "cppbuild", "label": "cpp: build", "command": "/usr/bin/g++", "args": ["-g", "a.cpp"], "group": "build" });
-        std::fs::write(folder.join(".vscode/tasks.json"), json!({ "version": "2.0.0", "tasks": [configuration] }).to_string()).unwrap();
-        let workspace = config::workspace::Workspace::folder(folder.clone());
+        // The first folder configures no task; the other two configure the same one under labels of their own.
+        for (folder, label) in [("a", None), ("b", Some("b: build")), ("c", Some("c: build"))] {
+            std::fs::create_dir_all(dir.join(folder).join(".vscode")).unwrap();
+            let tasks: Vec<Value> = label.map(|label| json!({ "type": "cppbuild", "label": label, "command": "/usr/bin/g++", "args": ["-g", "a.cpp"], "group": "build" })).into_iter().collect();
+            std::fs::write(dir.join(folder).join(".vscode/tasks.json"), json!({ "version": "2.0.0", "tasks": tasks }).to_string()).unwrap();
+        }
+        let workspace_file = dir.join("test.code-workspace");
+        std::fs::write(&workspace_file, r#"{ "folders": [{ "path": "a" }, { "path": "b" }, { "path": "c" }] }"#).unwrap();
+        let workspace = config::workspace::Workspace::open(workspace_file);
         let (sender, host) = std::sync::mpsc::channel();
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace.clone()), crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(sender), cx));
         let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace));
@@ -1209,9 +1212,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let args = resolve_args.expect("the provider is asked to resolve the configuration");
         assert_eq!((args[0].clone(), args[1]["definition"]["type"].clone()), (json!(1), json!("cppbuild")));
-        let task = tasks.iter().find(|task| task.label == "cpp: build").expect("the resolved task is listed");
-        assert_eq!(task.execution.as_ref().unwrap()["command"], "/usr/bin/g++");
-        assert!(!task.configures, "the configuration is merged into the resolved task");
+        assert_eq!(tasks.len(), 2, "each folder's configuration is a task");
+        for folder in ["b", "c"] {
+            let task = tasks.iter().find(|task| task.label == format!("{folder}: build")).expect("the resolved task is listed");
+            let execution = task.execution.as_ref().unwrap();
+            assert_eq!(execution["command"], "/usr/bin/g++");
+            assert!(!task.configures, "the configuration is merged into the resolved task");
+            assert_eq!(task.workspace_folder.as_deref(), Some(dir.join(folder).as_path()));
+            let cwd = workbench.read_with(cx, |workbench, _| workbench.task_launch_config(task, execution).0.cwd);
+            assert_eq!(cwd, dir.join(folder), "it runs in the folder that configures it");
+        }
     }
 
     #[gpui::test]
