@@ -210,6 +210,8 @@ struct OffscreenState {
     keyboard: bool,
     hovered: bool,
     pressed: bool,
+    /// The scale of the touchpad pinch going on (`pinch`): it outlives a frame's listeners.
+    pinch_scale: f32,
 }
 
 impl OffscreenState {
@@ -217,6 +219,16 @@ impl OffscreenState {
     /// document has one focused iframe. A view not placed yet has no window to share.
     fn loses_keyboard_to(&self, taker: &OffscreenState) -> bool {
         self.keyboard && self.window.is_some() && self.window == taker.window
+    }
+
+    /// The wheel delta of a pinch update: GPUI gives the change of the gesture's scale, which starts at 1.
+    fn pinch(&mut self, phase: TouchPhase, delta: f32) -> Option<f64> {
+        if phase == TouchPhase::Started {
+            self.pinch_scale = 1.;
+        }
+        let wheel = pinch_wheel_delta(self.pinch_scale, delta)?;
+        self.pinch_scale += delta;
+        Some(wheel)
     }
 }
 
@@ -390,20 +402,14 @@ impl Offscreen {
             view.send_pointer(gdk_pointer(Pointer::Up { button: event.button }, event.modifiers), event.position - origin);
         });
         // Chromium hands a page a touchpad pinch as Ctrl+wheel events (touchpad_pinch_event_queue.cc), which PDF.js
-        // zooms by (`isPinchToZoom`); WebKitGTK would zoom the whole page instead. GPUI gives each update's change of
-        // the gesture's scale, so the scale it changes from is kept here.
+        // zooms by (`isPinchToZoom`); WebKitGTK would zoom the whole page instead.
         let (view, boxes) = (self.clone(), hitboxes.clone());
-        let scale = std::cell::Cell::new(1.0_f32);
         window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || !over(&boxes, window) {
                 return;
             }
             cx.stop_propagation();
-            if event.phase == TouchPhase::Started {
-                scale.set(1.);
-            }
-            let Some(y) = pinch_wheel_delta(scale.get(), event.delta) else { return };
-            scale.set(scale.get() + event.delta);
+            let Some(y) = view.state.borrow_mut().pinch(event.phase, event.delta) else { return };
             view.send_scroll(event.position - origin, 0., y, gpui::Modifiers { control: true, ..event.modifiers });
         });
         let (view, boxes) = (self.clone(), hitboxes);
@@ -1411,6 +1417,21 @@ mod tests {
         assert!((page_delta(2., -1.).unwrap() - (100. * 2_f64.ln())).abs() < 1e-4, "halving the scale zooms out");
         assert_eq!(page_delta(1., 0.), None);
         assert_eq!(page_delta(1., -1.), None);
+    }
+
+    /// The view keeps the scale between updates, so the page redrawing in between changes nothing: 1 to 2 and back
+    /// cancels out, and the next pinch starts at 1 again.
+    #[test]
+    fn a_pinch_goes_on_from_the_scale_it_reached() {
+        use gpui::TouchPhase;
+        let mut state = OffscreenState::default();
+        assert_eq!(state.pinch(TouchPhase::Started, 0.), None);
+        let zoom_in = state.pinch(TouchPhase::Moved, 1.).unwrap();
+        let zoom_out = state.pinch(TouchPhase::Moved, -1.).unwrap();
+        assert!(zoom_in < 0. && (zoom_in + zoom_out).abs() < 1e-9, "{zoom_in} {zoom_out}");
+        state.pinch(TouchPhase::Moved, 2.);
+        state.pinch(TouchPhase::Started, 0.);
+        assert_eq!(state.pinch(TouchPhase::Moved, 1.), Some(zoom_in));
     }
 
     /// The keypad's operators press their own GDK keys, with or without Ctrl; other keys as before.
