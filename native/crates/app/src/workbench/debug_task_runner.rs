@@ -195,13 +195,13 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
                 terminate(this, cx, false)?;
                 break Ok(Some(CANCELLED));
             }
-            _ = not_tracked => match on_workbench(this, cx, |workbench, _, _| workbench.debug_task_started(&task.id))? {
+            _ = not_tracked => match on_workbench(this, cx, |workbench, _, _| workbench.debug_task_started(&task))? {
                 Some(true) => {}
                 Some(false) => break Err(crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugTaskRunner#taskNotTracked", "The task '{0}' has not exited and doesn't have a 'problemMatcher' defined. Make sure to define a problem matcher for watch tasks.", &[&task_label(task_id)])),
                 None => not_tracked = timer(cx, wait_time),
             },
             _ = slow => {
-                let (launched, hide) = on_workbench(this, cx, |workbench, _, _| (workbench.debug_task_started(&task.id).is_some(), workbench.setting("debug.hideSlowPreLaunchWarning") == true))?;
+                let (launched, hide) = on_workbench(this, cx, |workbench, _, _| (workbench.debug_task_started(&task).is_some(), workbench.setting("debug.hideSlowPreLaunchWarning") == true))?;
                 if !launched {
                     slow = timer(cx, 10);
                 } else if !hide {

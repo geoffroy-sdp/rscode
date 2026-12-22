@@ -153,9 +153,16 @@ impl Task {
         task
     }
 
-    /// `ConfiguringTask` matching: same type and the configuration's key equals the provided task's.
+    /// `ConfiguringTask` matching: same type and the configuration's key equals the provided task's, in one folder
+    /// (`_getCustomTaskPromises` goes folder by folder); without a folder open there is one set.
     pub fn configures_task(&self, provided: &Task) -> bool {
-        self.configures && self.definition["_key"] == provided.definition["_key"]
+        self.configures && self.definition["_key"] == provided.definition["_key"] && (provided.workspace_folder.is_none() || self.workspace_folder == provided.workspace_folder)
+    }
+
+    /// `getMapKey` less the instance: the folder and the id, as two folders may configure the same contributed task.
+    pub fn map_key(&self) -> String {
+        let folder = self.workspace_folder.as_deref().unwrap_or(Path::new(""));
+        format!("{}|{}", folder.display(), self.id)
     }
 }
 
