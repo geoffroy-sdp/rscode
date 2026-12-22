@@ -45,6 +45,8 @@ pub(super) struct AuxiliaryWindows {
     /// The last session's `editorparts.state` until `restore_auxiliary_windows`: the editor part state saved before then
     /// (a restored backup changes the editors) keeps it.
     pub(super) unrestored: Option<Value>,
+    /// The custom documents' backups found meanwhile (`restore_custom_document`): their editors may be in those windows.
+    pub(super) unrestored_documents: Vec<Value>,
 }
 
 struct AuxiliaryWindowState {
@@ -638,8 +640,33 @@ impl Workbench {
         self.auxiliary_windows.unrestored = None;
         if let Some(state) = self.stored_editor_parts_state().filter(|_| reopen) {
             self.restore_auxiliary_parts(&state, cx);
+            self.restore_deferred_documents();
+            self.editors_changed(cx);
+        } else if !self.auxiliary_windows.unrestored_documents.is_empty() {
+            self.restore_deferred_documents();
             self.editors_changed(cx);
         }
+        self.resolve_custom_editors(cx);
+    }
+
+    /// Each backed up custom document: the editor an editor window restored takes its backup, another opens in the
+    /// background of the main part.
+    fn restore_deferred_documents(&mut self) {
+        let documents = std::mem::take(&mut self.auxiliary_windows.unrestored_documents);
+        if documents.is_empty() {
+            return;
+        }
+        let group = self.editors.id;
+        self.activate_group(self.part_active_group(MAIN_PART).expect("the main part has a group"));
+        let (main, active) = (self.editors.id, self.editors.active().map(|editor| editor.model_id));
+        for meta in &documents {
+            self.restore_custom_document(meta);
+        }
+        self.activate_group(main);
+        if let Some(index) = active.and_then(|id| self.editors.editors.iter().position(|editor| editor.model_id == id)) {
+            self.editors.activate(index);
+        }
+        self.activate_group(group);
     }
 
     /// While a tab drags out of this window: the window under the pointer gets the moves and the release (see the

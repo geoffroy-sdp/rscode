@@ -1009,20 +1009,31 @@ fn a_custom_editor_in_an_editor_window_comes_back_after_a_restored_backup(cx: &m
             workbench.workspace_storage.clone()
         })
     };
-    let (workbench, _receiver, cx) = open(cx, &dir);
-    workbench.update(cx, |workbench, cx| {
-        workbench.workspace_storage = storage;
-        workbench.restore_editor_part_state();
-        assert!(workbench.webview_panels.panels.is_empty(), "the editor is in the other window");
-        // `restore_backups` ends with this save.
-        workbench.save_editor_part_state();
-        workbench.restore_auxiliary_windows(true, cx);
-    });
-    cx.run_until_parked();
-    workbench.update(cx, |workbench, _| {
-        let resources: Vec<Value> = workbench.webview_panels.panels.iter().filter_map(|panel| panel.custom.as_ref()).map(|custom| custom.resource.clone()).collect();
-        assert_eq!(resources, [resource(&dir)]);
-        assert!(workbench.stored_editor_parts_state().is_some());
-    });
+    let stored = storage.lock().unwrap().get("memento/workbench.parts.editor").unwrap().to_owned();
+    let other = Uri::file(&dir.join("folder/b.bin").to_string_lossy()).to_json();
+    // `reopen` false: the window opens files instead of its last editors, and the backups still open.
+    for (reopen, part) in [(true, 1), (false, 0)] {
+        let mut cx = cx.clone();
+        let (workbench, _receiver, cx) = open(&mut cx, &dir);
+        workbench.update(cx, |workbench, cx| {
+            workbench.workspace_storage.lock().unwrap().set("memento/workbench.parts.editor", stored.clone());
+            workbench.restore_editor_part_state();
+            // `restore_backups`: a.bin was dirty in the editor window, b.bin has no editor; it ends with a save.
+            workbench.restore_custom_document(&json!({ "viewType": VIEW_TYPE, "backupId": "b1", "editorResource": resource(&dir) }));
+            workbench.restore_custom_document(&json!({ "viewType": VIEW_TYPE, "backupId": "b2", "editorResource": other }));
+            assert!(workbench.webview_panels.panels.is_empty(), "the editor windows are not back yet");
+            workbench.save_editor_part_state();
+            workbench.restore_auxiliary_windows(reopen, cx);
+        });
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            let documents: Vec<_> = workbench.webview_panels.panels.iter().map(|panel| {
+                let custom = panel.custom.as_ref().unwrap();
+                let (group, _) = workbench.webview_editor_group(&panel.handle).unwrap();
+                (custom.resource.clone(), custom.backup_id.clone().unwrap(), workbench.part_of_group(group).unwrap())
+            }).collect();
+            assert_eq!(documents, [(resource(&dir), "b1".to_owned(), part), (other.clone(), "b2".to_owned(), 0)], "one editor each");
+        });
+    }
     let _ = std::fs::remove_dir_all(dir);
 }

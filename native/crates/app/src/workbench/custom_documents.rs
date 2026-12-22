@@ -376,6 +376,11 @@ impl Workbench {
             }
             return;
         }
+        if self.auxiliary_windows.unrestored.is_some() {
+            // Its editor may be in an editor window, which opens after the backups are restored.
+            self.auxiliary_windows.unrestored_documents.push(meta.clone());
+            return;
+        }
         drop(self.host.activate_by_event(&format!("onCustomEditor:{view_type}")));
         let retain = self.custom_editor_provider(view_type).is_some_and(|(_, retain)| retain);
         let title = meta["customTitle"].as_str().unwrap_or_default().to_owned();
