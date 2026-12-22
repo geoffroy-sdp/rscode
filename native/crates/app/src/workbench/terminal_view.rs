@@ -990,11 +990,13 @@ impl Workbench {
 
     /// `getDefaultProfile` with `allowAutomationShell`, a task's shell: the path and arguments of
     /// `terminal.integrated.automationProfile.<platform>` (`_isValidAutomationProfile`: one with a path), else the default profile's.
+    /// Their variables resolve in the last active folder, and one that does not resolve stays as written (`_resolveProfile`).
     pub(super) fn automation_shell(&self) -> (PathBuf, Vec<String>) {
         let automation = self.setting(&profiles::setting("automationProfile"));
-        let automation = self.resolve_variables(&automation, None).unwrap_or(automation);
+        let folder = self.last_active_workspace_root().map(PathBuf::from);
+        let resolved = |value: &str| self.resolve_variables(&json!(value), folder.clone()).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_else(|| value.to_owned());
         match automation["path"].as_str() {
-            Some(path) => (path.into(), automation["args"].as_array().into_iter().flatten().filter_map(|arg| arg.as_str().map(str::to_owned)).collect()),
+            Some(path) => (resolved(path).into(), automation["args"].as_array().into_iter().flatten().filter_map(Value::as_str).map(resolved).collect()),
             None => {
                 let profile = self.default_terminal_profile();
                 (profile.path, profile.args)

@@ -49,6 +49,17 @@ pub fn detect(configured: &Value, shells_file: &str, env_path: Option<&str>) -> 
         .collect()
 }
 
+/// terminalTaskSystem.ts `_createShellLaunchConfig`: the arguments that make the shell `executable` run a command line.
+pub fn run_command_args(executable: &Path, windows: bool) -> &'static [&'static str] {
+    let name = executable.to_string_lossy().rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase();
+    match (windows, name.as_str()) {
+        (true, "powershell.exe" | "pwsh.exe") => &["-Command"],
+        (true, "wsl.exe") => &["-e"],
+        (false, _) | (true, "bash.exe" | "zsh.exe" | "nu.exe") => &["-c"],
+        (true, _) => &["/d", "/c"],
+    }
+}
+
 /// `getValidatedProfile`'s `variableResolver` over a profile's path or paths; a path that does not resolve stays as written.
 fn resolved_paths(path: &Value, context: &crate::variables::VariableContext) -> Option<Vec<String>> {
     let paths = match path {
@@ -445,14 +456,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_shell_runs_a_command_line_with_its_own_flag() {
+        for (shell, args) in [("C:\\Windows\\System32\\cmd.exe", &["/d", "/c"][..]), ("C:\\pwsh.EXE", &["-Command"]), ("C:/Git/bin/bash.exe", &["-c"]), ("wsl.exe", &["-e"])] {
+            assert_eq!(run_command_args(Path::new(shell), true), args, "{shell}");
+        }
+        assert_eq!(run_command_args(Path::new("/usr/bin/pwsh"), false), ["-c"]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_configured_path_resolves_its_variables() {
-        let home = std::env::home_dir().expect("a home directory");
-        let configured = json!({ "home": { "path": "${userHome}/../../bin/sh" }, "env": { "path": ["${env:RSCODE_NOT_SET}/sh", "${env:HOME}/../../bin/sh"] }, "gone": { "path": "${env:HOME}/no/such/shell" } });
-        let paths: Vec<_> = detect(&configured, "", None).into_iter().map(|profile| (profile.name, profile.path)).collect();
-        let expected = home.join("../../bin/sh");
-        assert_eq!(paths, [("home".to_owned(), expected.clone()), ("env".to_owned(), expected)]);
+        let context = crate::variables::VariableContext { env: HashMap::from([("SHELLS".into(), "/opt/shells".into())]), home: Some("/srv/alice".into()), ..Default::default() };
+        assert_eq!(resolved_paths(&json!("${userHome}/bin/sh"), &context), Some(vec!["/srv/alice/bin/sh".to_owned()]));
+        assert_eq!(resolved_paths(&json!(["${env:SHELLS}/zsh", "/bin/sh"]), &context), Some(vec!["/opt/shells/zsh".to_owned(), "/bin/sh".into()]));
+        assert_eq!(resolved_paths(&Value::Null, &context), None);
+        // `detect` resolves before it looks for the file: an unset variable is empty, which leaves the path of a shell.
+        let configured = json!({ "sh": { "path": "${env:RSCODE_TEST_NOT_SET}/bin/sh" } });
+        assert_eq!(detect(&configured, "", None).into_iter().map(|profile| profile.path).collect::<Vec<_>>(), [PathBuf::from("/bin/sh")]);
     }
 
     // macOS only: a container's user may have no passwd entry.
