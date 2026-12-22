@@ -901,6 +901,38 @@ fn a_new_terminal_in_a_multi_folder_workspace_starts_in_the_picked_folder(cx: &m
     assert_eq!(cwds(cx).len(), 1, "a canceled pick creates no terminal");
 }
 
+/// terminalActions.ts `createNewTerminal` with `terminal.integrated.defaultLocation: "editor"`: the new terminal is an
+/// editor, in the folder picked as in the panel.
+#[gpui::test]
+fn a_new_terminal_opens_in_the_editor_area_when_that_is_its_default_location(cx: &mut gpui::TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("rscode-terminal-default-location-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("User")).unwrap();
+    std::fs::write(dir.join("User/settings.json"), r#"{ "terminal.integrated.defaultLocation": "editor" }"#).unwrap();
+    let settings = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None);
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    let mut workspace = config::workspace::Workspace::folder(a);
+    workspace.folders.push(config::workspace::WorkspaceFolder::file(b.clone(), "b".into()));
+    let settings = std::sync::Arc::new(std::sync::Mutex::new(settings));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace), crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+    let run = |command: &str, cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| _ = workbench.execute_command(command, Vec::new(), window, cx));
+        cx.run_until_parked();
+    };
+    run("workbench.action.terminal.new", cx);
+    run("quickInput.next", cx);
+    run("workbench.action.acceptSelectedQuickOpenItem", cx);
+    workbench.read_with(cx, |workbench, _| {
+        let view = &workbench.terminal_view;
+        assert!(view.group_instances().is_empty(), "no terminal in the panel");
+        let [editor] = view.editor_instances.as_slice() else { panic!("one editor terminal: {:?}", view.editor_instances) };
+        assert_eq!(view.instance(*editor).unwrap().launch.cwd, b);
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A terminal in a panel at the window's right edge, 200 lines written and scrolled to the top.
 fn terminal_with_output_at_the_right_edge(cx: &mut gpui::TestAppContext) -> (gpui::Entity<Workbench>, u32, &mut gpui::VisualTestContext) {
     let (workbench, cx) = workbench_with_terminals(1, cx);
@@ -1035,6 +1067,145 @@ fn localized_terminal_actions_keep_the_terminal_title(cx: &mut gpui::TestAppCont
         assert_eq!(input.prompt.as_deref(), Some("Podaj nazwę terminala"));
         assert_eq!(input.input_box.value, title);
     });
+}
+
+fn shell_profile(name: &str) -> super::ProfilePick {
+    super::ProfilePick::Shell(crate::terminal::profiles::Profile {
+        name: name.into(),
+        path: name.into(),
+        args: Vec::new(),
+        env: Default::default(),
+        icon: None,
+        color: None,
+        override_name: false,
+        auto_detected: false,
+        is_from_path: false,
+    })
+}
+
+fn contributed_profile(extension_id: &str, title: &str) -> super::ProfilePick {
+    super::ProfilePick::Contributed(super::ContributedProfile { extension_id: extension_id.into(), id: title.into(), title: title.into(), icon: None, color: None })
+}
+
+fn dropdown_items(actions: &[crate::menus::MenuAction]) -> Vec<String> {
+    actions
+        .iter()
+        .map(|action| match action {
+            crate::menus::MenuAction::Command { id, title, .. } => format!("{id} {title}"),
+            crate::menus::MenuAction::Separator => "-".into(),
+            crate::menus::MenuAction::Submenu { title, .. } => title.clone(),
+        })
+        .collect()
+}
+
+/// terminalMenus.ts `getTerminalActionBarArgs`: a create item and a split item per profile, the default one marked.
+#[test]
+fn the_new_terminal_dropdown_lists_each_profile_to_create_and_split() {
+    let picks = [shell_profile("bash"), shell_profile("zsh\t"), contributed_profile("ms-python.python", "Python")];
+    let (create, split) = super::profile_dropdown_actions(&picks, "bash");
+    assert_eq!(dropdown_items(&create), ["workbench.action.terminal.newWithProfile/0 bash (Default)", "workbench.action.terminal.newWithProfile/1 zsh", "workbench.action.terminal.newWithProfile/2 Python"]);
+    assert_eq!(dropdown_items(&split), ["workbench.action.terminal.split/0 bash (Default)", "workbench.action.terminal.split/1 zsh", "workbench.action.terminal.split/2 Python"]);
+}
+
+/// `splitProfiles` and `splitContributedProfiles`: the AI profiles come first, a separator after them only in the
+/// create items.
+#[test]
+fn the_new_terminal_dropdown_puts_ai_profiles_first() {
+    let picks = [shell_profile("bash"), shell_profile("Copilot CLI"), contributed_profile("anthropic.claude-code", "Agent"), contributed_profile("ms-python.python", "Python")];
+    let (create, split) = super::profile_dropdown_actions(&picks, "");
+    assert_eq!(dropdown_items(&create), ["workbench.action.terminal.newWithProfile/1 Copilot CLI", "workbench.action.terminal.newWithProfile/2 Agent", "-", "workbench.action.terminal.newWithProfile/0 bash", "workbench.action.terminal.newWithProfile/3 Python"]);
+    assert_eq!(dropdown_items(&split), ["workbench.action.terminal.split/1 Copilot CLI", "workbench.action.terminal.split/2 Agent", "workbench.action.terminal.split/0 bash", "workbench.action.terminal.split/3 Python"]);
+}
+
+/// DEC mode 2026 synchronized output holds the previous viewport across partial chunks, skips redundant
+/// terminal repaints while held, paints immediately when `?2026l` arrives (or when back-to-back frames
+/// complete in one chunk), and falls back to releasing the hold after 1 second if `?2026l` never arrives.
+#[gpui::test]
+fn synchronized_output_holds_repaints_and_releases_on_end_or_timeout(cx: &mut gpui::TestAppContext) {
+    use super::super::layout::Part;
+    use super::super::part_view::CachedPart;
+
+    let (workbench, cx) = workbench_with_terminals(0, cx);
+    let launch = || crate::terminal::ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+    let id = workbench.update_in(cx, |workbench, window, cx| {
+        let id = workbench.add_terminal(launch(), None, window, cx);
+        workbench.show_terminal_tab(window, cx);
+        id
+    });
+    cx.run_until_parked();
+    let panel = workbench.read_with(cx, |workbench, _| workbench.part_views[&CachedPart::Grid(Part::Panel)].clone());
+    let panel_renders = |cx: &mut gpui::VisualTestContext| panel.read_with(cx, |part, _| part.renders);
+    let row0 = |cx: &mut gpui::VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| {
+            workbench.terminal_view.instance(id).unwrap().term.viewport_rows()[0].iter().map(|cell| cell.c).collect::<String>().trim_end().to_owned()
+        })
+    };
+    let held_and_timer = |cx: &mut gpui::VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| {
+            (workbench.terminal_view.instance(id).unwrap().term.is_render_held(), workbench.terminal_view.sync_output_timers.contains_key(&id))
+        })
+    };
+
+    workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, b"frame1", window, cx));
+    cx.run_until_parked();
+    assert_eq!(row0(cx), "frame1");
+    assert_eq!(held_and_timer(cx), (false, false));
+
+    // Mid-frame chunks hold the previous frame, arm one watchdog timer, and suppress redundant repaints.
+    let renders = panel_renders(cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, b"\x1b[?2026h\x1b[2J\x1b[Hpartial", window, cx));
+    cx.run_until_parked();
+    assert_eq!(held_and_timer(cx), (true, true));
+    assert_eq!(row0(cx), "frame1");
+    assert_eq!(panel_renders(cx), renders, "starting a sync hold suppresses mid-frame repaint");
+
+    workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, b" more", window, cx));
+    cx.run_until_parked();
+    assert_eq!(held_and_timer(cx), (true, true));
+    assert_eq!(row0(cx), "frame1");
+    assert_eq!(panel_renders(cx), renders, "subsequent mid-frame chunks suppress repaints");
+
+    // Closing `?2026l` cancels the watchdog and reveals the complete frame in one repaint.
+    workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, b"!\x1b[?2026l", window, cx));
+    cx.run_until_parked();
+    assert_eq!(held_and_timer(cx), (false, false));
+    assert_eq!(row0(cx), "partial more!");
+    assert_eq!(panel_renders(cx), renders + 1, "ending a sync hold triggers one atomic repaint");
+
+    // A missing `?2026l` is released after the 1-second safety timeout, and later mid-frame chunks do not slide the deadline.
+    let renders = panel_renders(cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, b"\x1b[?2026h\x1b[2J\x1b[Hstuck", window, cx));
+    cx.run_until_parked();
+    assert_eq!(held_and_timer(cx), (true, true));
+    assert_eq!(row0(cx), "partial more!");
+    assert_eq!(panel_renders(cx), renders);
+    cx.executor().advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    let before_mid_chunk = panel_renders(cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, b"!", window, cx));
+    cx.run_until_parked();
+    assert_eq!(panel_renders(cx), before_mid_chunk, "mid-frame chunk after 500ms still suppresses repaint");
+    cx.executor().advance_clock(std::time::Duration::from_millis(400));
+    cx.run_until_parked();
+    assert_eq!(held_and_timer(cx), (true, true));
+    assert_eq!(row0(cx), "partial more!");
+    let before_timeout = panel_renders(cx);
+    cx.executor().advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(held_and_timer(cx), (false, false));
+    assert_eq!(row0(cx), "stuck!");
+    assert!(panel_renders(cx) > before_timeout, "watchdog timeout releases the hold and repaints");
+
+    // Back-to-back frames in one chunk latch the finished frame, arm a fresh watchdog, and paint once without starvation.
+    let renders = panel_renders(cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.terminal_data(id, b"\x1b[?2026h\x1b[2J\x1b[HframeA\x1b[?2026l\x1b[?2026h\x1b[2J\x1b[HpartialB", window, cx));
+    cx.run_until_parked();
+    assert_eq!(held_and_timer(cx), (true, true));
+    assert_eq!(row0(cx), "frameA");
+    assert_eq!(panel_renders(cx), renders + 1, "back-to-back frames paint the completed latched frame");
+
+    workbench.update_in(cx, |workbench, window, cx| workbench.reuse_terminal(id, launch(), "", window, cx));
+    assert_eq!(held_and_timer(cx), (false, false));
 }
 
 /// macOS: the input method gets every key that only types text (Vietnamese Telex, OpenKey, Korean), as xterm.js's
@@ -1305,4 +1476,30 @@ fn reusing_a_terminal_retires_its_smooth_scrolling_task(cx: &mut gpui::TestAppCo
         workbench.reuse_terminal(id, launch, "", window, cx);
         assert!(workbench.terminal_view.smooth_scrolling.is_empty());
     });
+}
+
+/// terminalInstance.ts `_setShellIntegrationContextKey` and `setShellType`: `terminalShellIntegrationEnabled` holds
+/// while the focused terminal's shell integration is VS Code's, not out of focus; `terminalShellType` is the active
+/// terminal's detected shell, unset while unknown.
+#[gpui::test]
+fn the_focused_terminal_tells_its_shell_integration_and_shell_type(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx) = workbench_with_terminals(1, cx);
+    // The state is set beside the read: the test's real shell reports its own process title and sequences meanwhile.
+    let keys = |vscode: bool, shell_type: Option<&'static str>, cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, _| {
+            let id = workbench.terminal_view.group_instances()[0][0];
+            let instance = workbench.terminal_view.instance_mut(id).unwrap();
+            instance.shell_integration.vscode = vscode;
+            instance.shell_type = shell_type;
+            let context = workbench.key_context(window);
+            (context.get("terminalShellIntegrationEnabled").cloned(), context.get("terminalShellType").cloned())
+        })
+    };
+    workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.terminal_view.focus, cx));
+    cx.run_until_parked();
+    assert_eq!(keys(false, None, cx), (Some(serde_json::json!(false)), None));
+    assert_eq!(keys(true, Some("bash"), cx), (Some(serde_json::json!(true)), Some(serde_json::json!("bash"))));
+    workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.editor_focus, cx));
+    cx.run_until_parked();
+    assert_eq!(keys(true, Some("zsh"), cx), (Some(serde_json::json!(false)), Some(serde_json::json!("zsh"))));
 }
