@@ -959,6 +959,7 @@ fn a_custom_document_editor_comes_back_after_a_restart(cx: &mut TestAppContext) 
         register_provider(&workbench, cx);
         open_document(&workbench, &receiver, &dir, cx);
         workbench.update(cx, |workbench, _| {
+            workbench.webview_panels.panels[0].content_options = json!({ "enableScripts": true, "localResourceRoots": [resource(&dir)] });
             workbench.save_editor_part_state();
             workbench.workspace_storage.clone()
         })
@@ -971,6 +972,9 @@ fn a_custom_document_editor_comes_back_after_a_restart(cx: &mut TestAppContext) 
         let panel = &workbench.webview_panels.panels[0];
         assert_eq!((panel.view_type.as_str(), panel.title.as_str()), (VIEW_TYPE, "a.bin"));
         assert_eq!(panel.custom.as_ref().map(|custom| (custom.resource.clone(), custom.resolved)), Some((resource(&dir), false)));
+        // Saved again before the provider sets them, the content options are still there.
+        let saved = workbench.serialized_custom_editor(workbench.editors.active().unwrap()).unwrap();
+        assert_eq!((&saved["options"]["enableScripts"], &saved["options"]["localResourceRoots"]), (&json!(true), &json!([resource(&dir)])));
         // backup_tracker.rs: a dirty document's backup gives this editor its backup id rather than opening another.
         workbench.restore_custom_document(&json!({ "viewType": VIEW_TYPE, "backupId": "b1", "editorResource": resource(&dir) }));
         assert_eq!(workbench.webview_panels.panels.len(), 1);
@@ -984,5 +988,38 @@ fn a_custom_document_editor_comes_back_after_a_restart(cx: &mut TestAppContext) 
     answer(create, json!({ "editable": true }), cx);
     let resolve = next(&receiver, "$resolveCustomEditor");
     assert_eq!(resolve.args[0], resource(&dir));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// editorParts.ts `restoreParts` runs after the backups are restored, and a restored backup saves the editor part state:
+/// the editor windows' part of it stays until they are back.
+#[gpui::test]
+fn a_custom_editor_in_an_editor_window_comes_back_after_a_restored_backup(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let storage = {
+        let (workbench, receiver, cx) = open(cx, &dir);
+        register_provider(&workbench, cx);
+        open_document(&workbench, &receiver, &dir, cx);
+        run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
+        workbench.update(cx, |workbench, _| {
+            workbench.save_editor_part_state();
+            workbench.workspace_storage.clone()
+        })
+    };
+    let (workbench, _receiver, cx) = open(cx, &dir);
+    workbench.update(cx, |workbench, cx| {
+        workbench.workspace_storage = storage;
+        workbench.restore_editor_part_state();
+        assert!(workbench.webview_panels.panels.is_empty(), "the editor is in the other window");
+        // `restore_backups` ends with this save.
+        workbench.save_editor_part_state();
+        workbench.restore_auxiliary_windows(true, cx);
+    });
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, _| {
+        let resources: Vec<Value> = workbench.webview_panels.panels.iter().filter_map(|panel| panel.custom.as_ref()).map(|custom| custom.resource.clone()).collect();
+        assert_eq!(resources, [resource(&dir)]);
+        assert!(workbench.stored_editor_parts_state().is_some());
+    });
     let _ = std::fs::remove_dir_all(dir);
 }

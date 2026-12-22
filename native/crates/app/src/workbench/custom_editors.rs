@@ -1154,6 +1154,7 @@ impl Workbench {
         let (handle, document) = self.custom_document_panel(view_type, title, &extension, options["retainContextWhenHidden"] == true, Some(custom));
         let panel = self.webview_panel_mut(&handle).expect("just added");
         panel.find_enabled = options["enableFindWidget"] == true;
+        panel.content_options = options.clone();
         panel.state = value["state"].clone();
         Some(document)
     }

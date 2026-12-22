@@ -32,7 +32,7 @@ impl Workbench {
     /// The main part's state, and the editor windows' (editorParts.ts `saveState`: none without editor windows).
     pub(in crate::workbench) fn save_editor_part_state(&mut self) {
         let state = self.in_part(MAIN_PART, |workbench| workbench.part_state(MAIN_PART));
-        let parts = self.auxiliary_parts_state();
+        let parts = self.auxiliary_parts_state().or_else(|| self.auxiliary_windows.unrestored.clone());
         let mut storage = self.workspace_storage.lock().unwrap();
         let mut memento: Value = storage.get(MEMENTO_KEY).and_then(|stored| serde_json::from_str(stored).ok()).unwrap_or_else(|| json!({}));
         if memento[STATE_KEY] == state && memento.get(PARTS_STATE_KEY) == parts.as_ref() {
@@ -121,6 +121,7 @@ impl Workbench {
 
     /// The stored grid and its groups' file editors, in place of the one empty group a window starts with.
     pub(in crate::workbench) fn restore_editor_part_state(&mut self) {
+        self.auxiliary_windows.unrestored = self.stored_editor_parts_state();
         let stored = self.workspace_storage.lock().unwrap().get(MEMENTO_KEY).and_then(|stored| serde_json::from_str::<Value>(stored).ok());
         let Some(state) = stored.map(|memento| memento[STATE_KEY].clone()).filter(|state| !state["serializedGrid"].is_null()) else { return };
         if self.editors.has_several_groups() || !self.editors.editors.is_empty() {

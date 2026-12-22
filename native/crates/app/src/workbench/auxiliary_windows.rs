@@ -42,6 +42,9 @@ pub(super) struct AuxiliaryWindows {
     drag_over: Option<AnyWindowHandle>,
     /// The workbench's own window, as it last drew.
     pub(super) main_window: Option<AnyWindowHandle>,
+    /// The last session's `editorparts.state` until `restore_auxiliary_windows`: the editor part state saved before then
+    /// (a restored backup changes the editors) keeps it.
+    pub(super) unrestored: Option<Value>,
 }
 
 struct AuxiliaryWindowState {
@@ -623,9 +626,11 @@ impl Workbench {
         self.auxiliary_windows.active = part;
     }
 
-    /// At startup, once the main part restored its editors: the editor windows of the last session open again.
-    pub fn restore_auxiliary_windows(&mut self, cx: &mut Context<Self>) {
-        if let Some(state) = self.stored_editor_parts_state() {
+    /// At startup, once the main part restored its editors: the editor windows of the last session open again, unless
+    /// the window opens files instead (`reopen` false).
+    pub fn restore_auxiliary_windows(&mut self, reopen: bool, cx: &mut Context<Self>) {
+        self.auxiliary_windows.unrestored = None;
+        if let Some(state) = self.stored_editor_parts_state().filter(|_| reopen) {
             self.restore_auxiliary_parts(&state, cx);
             self.editors_changed(cx);
         }
