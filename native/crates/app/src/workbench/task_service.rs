@@ -2,9 +2,11 @@
 //! extensions' providers, run in feature terminals (shell and process) or extension pseudoterminals (custom
 //! executions), their dependencies, and problem matchers feeding the markers.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use exthost::session::ForwardedRequest;
 use futures::channel::oneshot;
@@ -101,16 +103,16 @@ pub struct TaskService {
     /// mainThreadTask.ts `_requestedExecutions`: the executions `$executeTask` asked for whose run has not settled, by
     /// task id, the last one asked for.
     requested: HashMap<String, RequestedExecution>,
-    /// Counts the requested executions.
-    requested_runs: u64,
 }
 
-/// mainThreadTask.ts `IRequestedExecution`.
-struct RequestedExecution {
-    run: u64,
-    /// `Task::map_key` of the task once it is found, which tells it from another folder's of the same id.
-    key: Option<String>,
-    /// `$terminateTask` asked to end it before it was active.
+/// mainThreadTask.ts `IRequestedExecution`, which the run keeps when a later one of the same id takes its place.
+type RequestedExecution = Rc<Cell<Requested>>;
+
+#[derive(Clone, Copy, Default)]
+struct Requested {
+    /// The terminal of the instance the run selected.
+    terminal: Option<u32>,
+    /// `$terminateTask` asked to end it before that.
     terminate: bool,
 }
 
@@ -121,23 +123,18 @@ struct TaskTerminal {
 }
 
 impl TaskService {
-    /// `_trackRequestedExecution`: the run to give `untrack_requested`.
-    fn track_requested(&mut self, id: &str, task: Option<&Task>) -> u64 {
-        self.requested_runs += 1;
-        self.requested.insert(id.to_owned(), RequestedExecution { run: self.requested_runs, key: task.map(Task::map_key), terminate: false });
-        self.requested_runs
+    /// `_trackRequestedExecution`: the execution to hand to its run and to `untrack_requested`.
+    fn track_requested(&mut self, id: &str) -> RequestedExecution {
+        let requested = RequestedExecution::default();
+        self.requested.insert(id.to_owned(), requested.clone());
+        requested
     }
 
     /// `_untrackRequestedExecution`: a later execution of the same id stays.
-    fn untrack_requested(&mut self, id: &str, run: u64) {
-        if self.requested.get(id).is_some_and(|requested| requested.run == run) {
+    fn untrack_requested(&mut self, id: &str, execution: &RequestedExecution) {
+        if self.requested.get(id).is_some_and(|requested| Rc::ptr_eq(requested, execution)) {
             self.requested.remove(id);
         }
-    }
-
-    /// Whether `$terminateTask` asked to end the execution of `task` before it was active.
-    fn stop_requested(&self, task: &Task) -> bool {
-        self.requested.get(&task.id).is_some_and(|requested| requested.terminate && requested.key.as_ref() == Some(&task.map_key()))
     }
 
     /// `_createTerminal`: a `dedicated` task takes its own ended terminal back; a `shared` one its own idle terminal,
@@ -305,13 +302,13 @@ impl Workbench {
                     let folder = Some(&value["workspaceFolder"]).filter(|folder| folder.is_object()).map(|folder| PathBuf::from(crate::uri::json_fs_path(folder)));
                     let folder = folder.filter(|folder| self.folder_paths().iter().flatten().any(|known| known == folder));
                     // Tracked before the task is found, since a termination can arrive meanwhile.
-                    let requested = execute.then(|| self.tasks.track_requested(&id, None));
+                    let requested = execute.then(|| self.tasks.track_requested(&id));
                     let (reply, receiver) = oneshot::channel();
                     cx.spawn_in(window, async move |workbench, cx| {
                         let tasks = fetched.await.unwrap_or_default();
                         let untrack = |workbench: &mut Workbench| {
-                            if let Some(run) = requested {
-                                workbench.tasks.untrack_requested(&id, run);
+                            if let Some(requested) = &requested {
+                                workbench.tasks.untrack_requested(&id, requested);
                             }
                         };
                         let Some(task) = tasks.into_iter().find(|task| task.id == id && (folder.is_none() || task.workspace_folder == folder)) else {
@@ -320,14 +317,7 @@ impl Workbench {
                             return;
                         };
                         let _ = reply.send(Ok(json!({ "id": id, "task": task.to_dto() })));
-                        let Some(run) = requested else { return };
-                        let ran = workbench.update_in(cx, |workbench, window, cx| {
-                            if let Some(requested) = workbench.tasks.requested.get_mut(&id).filter(|requested| requested.run == run) {
-                                requested.key = Some(task.map_key());
-                            }
-                            workbench.run_task(task, window, cx)
-                        });
-                        if let Ok(ran) = ran {
+                        if requested.is_some() && let Ok(ran) = workbench.update_in(cx, |workbench, window, cx| workbench.run_requested_task(task, requested.clone(), window, cx)) {
                             let _ = ran.await;
                             let _ = workbench.update(cx, |workbench, _| untrack(workbench));
                         }
@@ -340,11 +330,11 @@ impl Workbench {
                 self.tasks.known.insert(task.id.clone(), task.clone());
                 if execute {
                     let id = task.id.clone();
-                    let run = self.tasks.track_requested(&id, Some(&task));
-                    let ran = self.run_task(task, window, cx);
+                    let requested = self.tasks.track_requested(&id);
+                    let ran = self.run_requested_task(task, Some(requested.clone()), window, cx);
                     cx.spawn(async move |workbench, cx| {
                         let _ = ran.await;
-                        let _ = workbench.update(cx, |workbench, _| workbench.tasks.untrack_requested(&id, run));
+                        let _ = workbench.update(cx, |workbench, _| workbench.tasks.untrack_requested(&id, &requested));
                     })
                     .detach();
                 }
@@ -359,12 +349,11 @@ impl Workbench {
             }
             "$terminateTask" => {
                 let id = arg(0).as_str().unwrap_or_default().to_owned();
-                let terminal = match self.tasks.requested.get_mut(&id) {
+                let terminal = match self.tasks.requested.get(&id) {
                     Some(requested) => {
-                        let running = self.tasks.active.iter().rfind(|active| Some(active.task.map_key()) == requested.key).map(|active| active.terminal);
                         // A task that has not started yet stops as soon as its terminal is attached.
-                        requested.terminate = running.is_none();
-                        running
+                        requested.set(Requested { terminate: true, ..requested.get() });
+                        requested.get().terminal.filter(|terminal| self.tasks.active.iter().any(|active| active.terminal == *terminal))
                     }
                     None => match self.tasks.active.iter().find(|active| active.task.id == id) {
                         Some(active) => Some(active.terminal),
@@ -594,6 +583,11 @@ impl Workbench {
 
     /// `run`: dependencies first, then the task; the receiver gets its exit code once it ends.
     pub(super) fn run_task(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) -> oneshot::Receiver<Option<i32>> {
+        self.run_requested_task(task, None, window, cx)
+    }
+
+    /// `run` with the `$executeTask` it is for (`onDidSelectInstance`).
+    fn run_requested_task(&mut self, task: Task, requested: Option<RequestedExecution>, window: &mut Window, cx: &mut Context<Self>) -> oneshot::Receiver<Option<i32>> {
         let (reply, receiver) = oneshot::channel();
         // `CustomExecutionAccepted` (`reserveCustomExecution`): the host keeps a custom execution's callback from
         // the moment the run is accepted, before its dependencies, until `$OnDidEndTask` with the start id.
@@ -603,7 +597,7 @@ impl Workbench {
             self.host.send("ExtHostTask", "$onWillStartTask", vec![json!(task.id), json!(start_id)]);
         }
         if task.depends_on.is_empty() {
-            self.start_task(task, start_id, reply, window, cx);
+            self.start_task(task, requested, start_id, reply, window, cx);
             return receiver;
         }
         let fetched = self.fetch_tasks(None, cx);
@@ -620,7 +614,7 @@ impl Workbench {
                 let _ = reply.send(None);
                 return;
             }
-            let _ = workbench.update_in(cx, |workbench, window, cx| workbench.start_task(task, start_id, reply, window, cx));
+            let _ = workbench.update_in(cx, |workbench, window, cx| workbench.start_task(task, requested, start_id, reply, window, cx));
         })
         .detach();
         receiver
@@ -628,9 +622,9 @@ impl Workbench {
 
     /// `_executeCommand`: the task's `${command:...}` and `${input:...}` are asked for first (`_acquireInput`), then it
     /// runs with them replaced; a cancelled prompt ends the task without running it.
-    fn start_task(&mut self, task: Task, start_id: Option<String>, reply: oneshot::Sender<Option<i32>>, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_task(&mut self, task: Task, requested: Option<RequestedExecution>, start_id: Option<String>, reply: oneshot::Sender<Option<i32>>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(variables) = super::configuration_resolver::task_interactive_variables(&task) else {
-            return self.launch_task(task, start_id, reply, window, cx);
+            return self.launch_task(task, requested, start_id, reply, window, cx);
         };
         // `resolveWithInteraction` with ConfigurationTarget.USER for a user task: the inputs of the profile's tasks.json.
         let inputs = match task.is_user() {
@@ -640,7 +634,7 @@ impl Workbench {
         cx.spawn_in(window, async move |workbench, cx| {
             let resolved = super::configuration_resolver::resolve_with_interaction(&workbench, cx, &variables, "tasks", inputs.as_deref(), &Default::default()).await;
             let _ = workbench.update_in(cx, |workbench, window, cx| match resolved {
-                Ok(Some(resolved)) => workbench.launch_task(super::configuration_resolver::task_with_variables(task, &resolved), start_id, reply, window, cx),
+                Ok(Some(resolved)) => workbench.launch_task(super::configuration_resolver::task_with_variables(task, &resolved), requested, start_id, reply, window, cx),
                 outcome => {
                     if let Err(message) = outcome {
                         workbench.notify_error(message);
@@ -656,7 +650,7 @@ impl Workbench {
     }
 
     /// terminalTaskSystem.ts `_executeInTerminal`: a terminal named after the task runs it.
-    fn launch_task(&mut self, task: Task, start_id: Option<String>, reply: oneshot::Sender<Option<i32>>, window: &mut Window, cx: &mut Context<Self>) {
+    fn launch_task(&mut self, task: Task, requested: Option<RequestedExecution>, start_id: Option<String>, reply: oneshot::Sender<Option<i32>>, window: &mut Window, cx: &mut Context<Self>) {
         // `run`: past `runOptions.instanceLimit` (1 by default) the task does not start again; the caller waits for the
         // newest instance and `_handleInstancePolicy` applies.
         let instances: Vec<usize> = (0..self.tasks.active.len()).filter(|&index| self.tasks.active[index].task.map_key() == task.map_key()).collect();
@@ -668,8 +662,7 @@ impl Workbench {
                 self.host.send("ExtHostTask", "$OnDidEndTask", vec![json!({ "id": task.id, "task": task.to_dto() }), json!(start_id)]);
             }
             // `_setRequestedExecutionTask`: the instance the run selected is the one to end.
-            if self.tasks.stop_requested(&task) {
-                self.kill_terminal(self.tasks.active[newest].terminal, window, cx);
+            if self.select_requested_instance(requested, self.tasks.active[newest].terminal, window, cx) {
                 return;
             }
             self.handle_instance_policy(&task, instances, window, cx);
@@ -775,9 +768,19 @@ impl Workbench {
         }
         self.task_status_active(terminal, has_collector);
         // terminalTaskSystem.ts `_attachTerminal`: a termination requested before the terminal was attached.
-        if self.tasks.stop_requested(&self.tasks.active.last().expect("pushed above").task) {
+        self.select_requested_instance(requested, terminal, window, cx);
+    }
+
+    /// `_setRequestedExecutionTask`: the instance an extension's run selected, ended at once when `$terminateTask` came
+    /// first; returns whether it was.
+    fn select_requested_instance(&mut self, requested: Option<RequestedExecution>, terminal: u32, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(requested) = requested else { return false };
+        let terminate = requested.get().terminate;
+        requested.set(Requested { terminal: Some(terminal), terminate });
+        if terminate {
             self.kill_terminal(terminal, window, cx);
         }
+        terminate
     }
 
     /// `_handleInstancePolicy`: the task's terminal shows, then the newest or oldest instance restarts, nothing
@@ -1365,6 +1368,47 @@ mod tests {
         assert_eq!(running(cx), ["b: build"]);
         answer_tasks(&host, &[], &execution, cx);
         assert_eq!(running(cx), ["b: build"], "c started and stopped");
+
+        // Stopped while c is looked up, and asked for again before it is found: only the second run goes on.
+        request("$executeTask", handle("c"), cx);
+        request("$terminateTask", json!(tasks[0].id), cx);
+        request("$executeTask", handle("c"), cx);
+        let mut starts = 0;
+        for _ in 0..6 {
+            cx.run_until_parked();
+            for message in host.try_iter() {
+                starts += usize::from(message.method == "$onDidStartTask");
+                let answer = match message.method {
+                    "$provideTasks" => json!({ "tasks": [] }),
+                    "$resolveTask" => cppbuild_task(&message.args[1]["_id"], None, execution.clone()),
+                    _ => Value::Null,
+                };
+                if let Some(reply) = message.reply {
+                    let _ = reply.send(Ok(answer));
+                }
+            }
+        }
+        assert_eq!((starts, running(cx)), (2, vec!["b: build".to_owned(), "c: build".into()]));
+        request("$terminateTask", json!(tasks[0].id), cx);
+        cx.run_until_parked();
+        assert_eq!(running(cx), ["b: build"]);
+
+        // With two instances allowed, the user's own, started after the extension's, goes on.
+        let mut twice = tasks.iter().find(|task| task.label == "c: build").unwrap().clone();
+        twice.run_options = json!({ "instanceLimit": 2 });
+        let requested = workbench.update_in(cx, |workbench, window, cx| {
+            let requested = workbench.tasks.track_requested(&twice.id);
+            drop(workbench.run_requested_task(twice.clone(), Some(requested.clone()), window, cx));
+            drop(workbench.run_task(twice.clone(), window, cx));
+            requested
+        });
+        let terminals = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.tasks.active.iter().map(|active| active.terminal).collect::<Vec<_>>());
+        let before = terminals(cx);
+        assert_eq!((before.len(), requested.get().terminal), (3, Some(before[1])));
+        request("$terminateTask", json!(twice.id), cx);
+        cx.run_until_parked();
+        assert_eq!(terminals(cx), [before[0], before[2]], "the extension's instance ends");
+        workbench.update(cx, |workbench, _| workbench.tasks.untrack_requested(&twice.id, &requested));
         assert!(workbench.read_with(cx, |workbench, _| workbench.tasks.requested.is_empty()));
         let _ = std::fs::remove_dir_all(&dir);
     }
