@@ -1012,7 +1012,8 @@ fn a_custom_editor_in_an_editor_window_comes_back_after_a_restored_backup(cx: &m
     let stored = storage.lock().unwrap().get("memento/workbench.parts.editor").unwrap().to_owned();
     let other = Uri::file(&dir.join("folder/b.bin").to_string_lossy()).to_json();
     // `reopen` false: the window opens files instead of its last editors, and the backups still open.
-    for (reopen, part) in [(true, 1), (false, 0)] {
+    // `opens` false: the editor window cannot open, and its editor shows in the main part.
+    for (reopen, opens, part) in [(true, true, 1), (true, false, 0), (false, true, 0)] {
         let mut cx = cx.clone();
         let (workbench, _receiver, cx) = open(&mut cx, &dir);
         workbench.update(cx, |workbench, cx| {
@@ -1025,6 +1026,10 @@ fn a_custom_editor_in_an_editor_window_comes_back_after_a_restored_backup(cx: &m
             workbench.save_editor_part_state();
             workbench.restore_auxiliary_windows(reopen, cx);
         });
+        if !opens {
+            // What `open_auxiliary_window` does when the platform gives no window.
+            workbench.update(cx, |workbench, cx| workbench.close_part_window(1, true, cx));
+        }
         cx.run_until_parked();
         workbench.read_with(cx, |workbench, _| {
             let documents: Vec<_> = workbench.webview_panels.panels.iter().map(|panel| {

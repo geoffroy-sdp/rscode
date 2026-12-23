@@ -340,7 +340,12 @@ impl Workbench {
             });
             let handle = match opened {
                 Ok(handle) => handle,
-                Err(error) => return eprintln!("[auxiliaryWindow] {error:#}"),
+                Err(error) => {
+                    eprintln!("[auxiliaryWindow] {error:#}");
+                    // Nothing shows the part: its editors come back to the main window.
+                    let _ = workbench.update(cx, |workbench, cx| workbench.close_part_window(part, true, cx));
+                    return;
+                }
             };
             let opened = workbench.update(cx, |workbench, _| match workbench.auxiliary_windows.windows.iter_mut().find(|window| window.part == part) {
                 Some(state) => state.handle = Some(handle),
@@ -356,19 +361,24 @@ impl Workbench {
     /// auxiliaryEditorPart.ts `close` (`doClose(true)`), when the window closes: its editors that would ask before
     /// closing (dirty ones) move to the main part's active group, the others close, and the part goes.
     pub(super) fn close_auxiliary_window(&mut self, part: u32, cx: &mut Context<Self>) {
+        self.close_part_window(part, false, cx);
+    }
+
+    /// Closes the part: its dirty editors, or `all` of them, move to the main part.
+    pub(super) fn close_part_window(&mut self, part: u32, all: bool, cx: &mut Context<Self>) {
         self.cancel_keybinding_repeat();
         if !self.auxiliary_windows.windows.iter().any(|window| window.part == part) {
             return;
         }
         let target = self.part_active_group(MAIN_PART).expect("the main part has a group");
         for group in self.part_groups(part) {
-            let dirty: Vec<_> = self.with_group(group, |workbench| {
-                let dirty: Vec<usize> = (0..workbench.editors.editors.len()).filter(|index| workbench.editor_shows_dirty(&workbench.editors.editors[*index])).collect();
-                dirty.into_iter().rev().map(|index| workbench.editors.take_editor(index)).collect()
+            let moved: Vec<_> = self.with_group(group, |workbench| {
+                let moved: Vec<usize> = (0..workbench.editors.editors.len()).filter(|index| all || workbench.editor_shows_dirty(&workbench.editors.editors[*index])).collect();
+                moved.into_iter().rev().map(|index| workbench.editors.take_editor(index)).collect()
             });
-            if !dirty.is_empty() {
+            if !moved.is_empty() {
                 self.with_group(target, |workbench| {
-                    for editor in dirty.into_iter().rev() {
+                    for editor in moved.into_iter().rev() {
                         workbench.insert_moved_editor(editor);
                     }
                 });
