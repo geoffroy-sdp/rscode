@@ -212,6 +212,8 @@ struct OffscreenState {
     pressed: bool,
     /// The scale of the touchpad pinch going on (`pinch`): it outlives a frame's listeners.
     pinch_scale: Option<f32>,
+    /// The wheel delta of its last update, for the view the pinch is over.
+    pinch_wheel: Option<f64>,
 }
 
 impl OffscreenState {
@@ -221,15 +223,16 @@ impl OffscreenState {
         self.keyboard && self.window.is_some() && self.window == taker.window
     }
 
-    /// The wheel delta of a pinch update: GPUI gives the change of the gesture's scale, which starts at 1.
-    fn pinch(&mut self, phase: TouchPhase, delta: f32) -> Option<f64> {
+    /// Follows a pinch update to its wheel delta: GPUI gives the change of the gesture's scale, which starts at 1.
+    fn pinch(&mut self, phase: TouchPhase, delta: f32) {
         if phase == TouchPhase::Started {
             self.pinch_scale = None;
         }
         let scale = self.pinch_scale.unwrap_or(1.);
-        let wheel = pinch_wheel_delta(scale, delta)?;
-        self.pinch_scale = Some(scale + delta);
-        Some(wheel)
+        self.pinch_wheel = pinch_wheel_delta(scale, delta);
+        if self.pinch_wheel.is_some() {
+            self.pinch_scale = Some(scale + delta);
+        }
     }
 }
 
@@ -404,20 +407,16 @@ impl Offscreen {
         });
         // Chromium hands a page a touchpad pinch as Ctrl+wheel events (touchpad_pinch_event_queue.cc), which PDF.js
         // zooms by (`isPinchToZoom`); WebKitGTK would zoom the whole page instead.
-        let (view, boxes) = (self.clone(), hitboxes.clone());
-        window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble {
-                return;
-            }
-            // Outside the view too: the gesture may come over it later, and its scale goes on meanwhile.
-            let wheel = view.state.borrow_mut().pinch(event.phase, event.delta);
-            if !over(&boxes, window) {
-                return;
-            }
-            cx.stop_propagation();
-            let Some(y) = wheel else { return };
-            view.send_scroll(event.position - origin, 0., y, gpui::Modifiers { control: true, ..event.modifiers });
-        });
+        let (view, tracked) = (self.clone(), self.clone());
+        on_pinch(
+            window,
+            hitboxes.clone(),
+            move |event| tracked.state.borrow_mut().pinch(event.phase, event.delta),
+            move |event| {
+                let Some(y) = view.state.borrow_mut().pinch_wheel.take() else { return };
+                view.send_scroll(event.position - origin, 0., y, gpui::Modifiers { control: true, ..event.modifiers });
+            },
+        );
         let (view, boxes) = (self.clone(), hitboxes);
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || !over(&boxes, window) {
@@ -896,6 +895,20 @@ fn keyval_from_name(name: &str) -> Option<u32> {
     // SAFETY: a pure lookup of a NUL-terminated name.
     let keyval = unsafe { gdk::ffi::gdk_keyval_from_name(name.as_ptr()) };
     (keyval != 0xff_ffff).then_some(keyval)
+}
+
+/// Runs `track` for each pinch update in the window, wherever it is, and `pinch` for one over `hitboxes`, the view's,
+/// which GPUI then sees no more. Tracking takes the capture phase, which another view that keeps the update does not end:
+/// the gesture may come over this one later, and its scale goes on meanwhile.
+fn on_pinch(window: &mut Window, hitboxes: Rc<Vec<Hitbox>>, track: impl Fn(&PinchEvent) + 'static, pinch: impl Fn(&PinchEvent) + 'static) {
+    window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
+        if phase == DispatchPhase::Capture {
+            track(event);
+        } else if hitboxes.iter().any(|hitbox| hitbox.is_hovered(window)) {
+            cx.stop_propagation();
+            pinch(event);
+        }
+    });
 }
 
 /// Runs `press` for a press over `hitboxes`, the view's, which GPUI then sees no more. No GPUI element keeps the focus
@@ -1431,13 +1444,17 @@ mod tests {
     fn a_pinch_goes_on_from_the_scale_it_reached() {
         use gpui::TouchPhase;
         let mut state = OffscreenState::default();
+        let pinch = |state: &mut OffscreenState, phase, delta| {
+            state.pinch(phase, delta);
+            state.pinch_wheel.take()
+        };
         // An update without its start, of a gesture older than the view, goes from 1 too.
-        let zoom_in = state.pinch(TouchPhase::Moved, 1.).unwrap();
-        let zoom_out = state.pinch(TouchPhase::Moved, -1.).unwrap();
+        let zoom_in = pinch(&mut state, TouchPhase::Moved, 1.).unwrap();
+        let zoom_out = pinch(&mut state, TouchPhase::Moved, -1.).unwrap();
         assert!(zoom_in < 0. && (zoom_in + zoom_out).abs() < 1e-9, "{zoom_in} {zoom_out}");
-        state.pinch(TouchPhase::Moved, 2.);
-        state.pinch(TouchPhase::Started, 0.);
-        assert_eq!(state.pinch(TouchPhase::Moved, 1.), Some(zoom_in));
+        pinch(&mut state, TouchPhase::Moved, 2.);
+        assert_eq!(pinch(&mut state, TouchPhase::Started, 0.), None);
+        assert_eq!(pinch(&mut state, TouchPhase::Moved, 1.), Some(zoom_in));
     }
 
     /// The keypad's operators press their own GDK keys, with or without Ctrl; other keys as before.
