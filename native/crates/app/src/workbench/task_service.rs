@@ -490,10 +490,14 @@ impl Workbench {
             self.start_task(task, start_id, reply, window, cx);
             return receiver;
         }
+        let configured = self.configured_tasks();
         let fetched = self.fetch_tasks(None, cx);
         cx.spawn_in(window, async move |workbench, cx| {
             let all = fetched.await.unwrap_or_default();
-            let dependencies: Vec<Task> = task.depends_on.iter().filter_map(|reference| find_task(&all, reference)).collect();
+            // `TaskDependency.uriFromSource`: the dependencies are of the folder that configures the task. shortcut: one it does
+            // not have is still taken from another folder, until a missing dependency stops the task as upstream.
+            let folder = config_folder(&task);
+            let dependencies: Vec<Task> = task.depends_on.iter().filter_map(|reference| find_folder_task(all.clone(), &configured, folder.as_deref(), reference).or_else(|| find_task(&all, reference))).collect();
             let ok = run_dependencies(&workbench, cx, dependencies, task.depends_in_sequence).await;
             if !ok {
                 // `executeTask` resolves with no exit code when a dependency failed; `CustomExecutionFinished`.
@@ -1046,6 +1050,34 @@ pub(super) fn find_task(tasks: &[Task], reference: &Value) -> Option<Task> {
     }
 }
 
+/// The folder whose tasks.json has the task (`TaskSourceKind.Workspace`), which its source names; none for a user's or an
+/// extension's own.
+fn config_folder(task: &Task) -> Option<PathBuf> {
+    (task.source["extensionId"] == "$core").then(|| PathBuf::from(crate::uri::json_fs_path(&task.source["scope"])))
+}
+
+/// `ITaskService.getTask(folder, identifier)`: the task of the folder or of the user's tasks.json, never one of another
+/// folder's tasks.json. Without a folder, any task. The port gives every provided task the first folder, so one no
+/// tasks.json configures is taken from any folder when this one has none.
+pub(super) fn find_folder_task(tasks: Vec<Task>, configured: &[Task], folder: Option<&Path>, reference: &Value) -> Option<Task> {
+    let Some(folder) = folder else { return find_task(&tasks, reference) };
+    let own: Vec<Task> = tasks.iter().filter(|task| config_folder(task).map_or(task.is_user() || task.workspace_folder.as_deref() == Some(folder), |config| config == folder)).cloned().collect();
+    let found = find_task(&own, reference).or_else(|| {
+        // `merge_tasks` gives a provided task the first folder's configuration alone: this folder's goes over it.
+        let configurations: Vec<Task> = configured.iter().filter(|task| task.configures && config_folder(task).as_deref() == Some(folder)).cloned().collect();
+        let configuration = find_task(&configurations, reference)?;
+        Some(tasks.iter().find(|task| configuration.configures_task(task))?.customize(&configuration))
+    });
+    if let Some(mut task) = found {
+        if config_folder(&task).is_some() {
+            task.workspace_folder = Some(folder.to_path_buf());
+        }
+        return Some(task);
+    }
+    let provided: Vec<Task> = tasks.into_iter().filter(|task| config_folder(task).is_none()).collect();
+    find_task(&provided, reference)
+}
+
 /// `_getGroupedTasks`: configured tasks replace the provided tasks they configure; the rest stay.
 fn merge_tasks(configured: Vec<Task>, provided: Vec<Task>) -> Vec<Task> {
     let mut result: Vec<Task> = Vec::new();
@@ -1396,5 +1428,30 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(labels, vec!["folder-a-task", "workspace-task"]);
+    }
+
+    #[test]
+    fn a_folder_s_task_is_its_own_or_the_user_s() {
+        let source = |folder: &str| json!({ "label": "Workspace", "extensionId": "$core", "scope": { "$mid": 1, "scheme": "file", "path": folder } });
+        let custom = |folder: &str| Task { label: "build".into(), definition: json!({ "type": "$customized", "_key": "build" }), source: source(folder), workspace_folder: Some(folder.into()), ..Task::default() };
+        let user = Task { source: json!({ "label": "User" }), label: "lint".into(), ..custom("/a") };
+        let provided = |name: &str| Task { label: format!("gulp: {name}"), definition: json!({ "type": "gulp", "_key": name }), source: json!({ "label": "gulp", "extensionId": "vscode.gulp" }), ..custom("/a") };
+        let configuration = |folder: &str, name: &str, label: &str| Task { label: label.into(), definition: json!({ "type": "gulp", "_key": name }), configures: true, ..custom(folder) };
+        // Both folders configure `watch`, under one label; b alone `pack`.
+        let configured = [configuration("/a", "watch", "watch"), configuration("/b", "watch", "watch"), configuration("/b", "pack", "pack")];
+        let mut tasks = merge_tasks(configured.to_vec(), vec![provided("test"), provided("watch"), provided("pack")]);
+        tasks.extend([custom("/a"), custom("/b"), user]);
+        let find = |folder: Option<&str>, label: &str| find_folder_task(tasks.clone(), &configured, folder.map(Path::new), &json!(label)).map(|task| task.workspace_folder.unwrap());
+        assert_eq!(find(Some("/b"), "build"), Some("/b".into()));
+        assert_eq!(find(Some("/a"), "build"), Some("/a".into()));
+        assert_eq!(find(Some("/c"), "build"), None, "another folder's task is not this one's");
+        assert_eq!(find(None, "build"), Some("/a".into()));
+        assert!(find(Some("/b"), "lint").is_some(), "a user task is every folder's");
+        assert!(find(Some("/b"), "gulp: test").is_some());
+        // A provided task runs in the folder that configures it.
+        for folder in ["/a", "/b"] {
+            assert_eq!(find(Some(folder), "watch"), Some(folder.into()));
+        }
+        assert_eq!((find(Some("/b"), "pack"), find(Some("/a"), "pack")), (Some("/b".into()), None));
     }
 }

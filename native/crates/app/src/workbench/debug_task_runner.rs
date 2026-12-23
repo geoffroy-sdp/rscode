@@ -1,7 +1,7 @@
 //! debugTaskRunner.ts: the tasks around a debug session (`preLaunchTask`, `postDebugTask`), the prompts after a
 //! failed task and the notification for a slow one.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use futures::channel::oneshot;
@@ -12,11 +12,10 @@ use serde_json::{Map, Value, json};
 use super::Workbench;
 use super::debug_service::on_workbench;
 use super::problems_view::MARKERS_VIEW_ID;
-use super::task_service::{DebugTaskWait, find_task};
+use super::task_service::{DebugTaskWait, find_folder_task};
 use crate::commands::Outcome;
 use crate::markers::{ERROR, ReadOptions};
 use crate::notifications::{Action, Notification, Progress, Run, Severity};
-use crate::tasks::configuration::Task;
 
 const DEBUG_TASK_ERROR_CHOICE_KEY: &str = "debug.taskerrorchoice";
 /// `IRunnerTaskSummary`.
@@ -132,30 +131,15 @@ async fn task_error_choice(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowCon
     Ok(choice == 0)
 }
 
-/// `ITaskService.getTask(root, taskId)`: the task of the session's folder or of the user's tasks.json, never one of
-/// another folder's tasks.json, a provided task it configures included. Without a folder, any task. The port gives every
-/// provided task the first folder, so one no tasks.json configures is taken from any folder when the session's has none.
-fn find_debug_task(tasks: Vec<Task>, folder: Option<&Path>, task_id: &Value) -> Option<Task> {
-    let Some(folder) = folder else { return find_task(&tasks, task_id) };
-    // `TaskSourceKind.Workspace`: the source names the folder whose tasks.json has the task.
-    let configured_in = |task: &Task| (task.source["extensionId"] == "$core").then(|| PathBuf::from(crate::uri::json_fs_path(&task.source["scope"])));
-    let (own, others): (Vec<Task>, Vec<Task>) = tasks.into_iter().partition(|task| match configured_in(task) {
-        Some(configured_in) => configured_in == folder,
-        None => task.is_user() || task.workspace_folder.as_deref() == Some(folder),
-    });
-    let provided: Vec<Task> = others.into_iter().filter(|task| configured_in(task).is_none()).collect();
-    find_task(&own, task_id).or_else(|| find_task(&provided, task_id))
-}
-
 /// `runTask`: the summary of the task's run, `None` with no task or when it did not need to run; an error for a
 /// task that cannot be found or a background task that never reports its start.
 pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, folder: Option<&Path>, task_id: &Value) -> Result<Option<TaskSummary>, String> {
     if no_task(task_id) {
         return Ok(None);
     }
-    let fetched = on_workbench(this, cx, |workbench, _, cx| workbench.fetch_tasks(None, cx))?;
+    let (configured, fetched) = on_workbench(this, cx, |workbench, _, cx| (workbench.configured_tasks(), workbench.fetch_tasks(None, cx)))?;
     let tasks = fetched.await.unwrap_or_default();
-    let Some(task) = find_debug_task(tasks, folder, task_id) else {
+    let Some(task) = find_folder_task(tasks, &configured, folder, task_id) else {
         return Err(match task_id.as_str() {
             Some(name) => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugTaskRunner#DebugTaskNotFoundWithTaskId", "Could not find the task '{0}'.", &[name]),
             None => crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugTaskRunner#DebugTaskNotFound"), "Could not find the specified task.").into_owned(),
@@ -331,27 +315,8 @@ mod tests {
         (workbench, cx, receiver)
     }
 
-    #[test]
-    fn a_debug_task_is_the_session_folder_s() {
-        let source = |folder: &str| json!({ "label": "Workspace", "extensionId": "$core", "scope": { "$mid": 1, "scheme": "file", "path": folder } });
-        let custom = |folder: &str| Task { label: "build".into(), source: source(folder), workspace_folder: Some(folder.into()), ..Task::default() };
-        let user = Task { source: json!({ "label": "User" }), label: "lint".into(), ..custom("/a") };
-        let provided = Task { label: "gulp: test".into(), source: json!({ "label": "gulp", "extensionId": "vscode.gulp" }), ..custom("/a") };
-        // A provided task b's tasks.json configures: the first folder's as every provided one, b's by its source.
-        let configured = Task { label: "watch".into(), source: source("/b"), ..custom("/a") };
-        let tasks = vec![custom("/a"), custom("/b"), user, provided, configured];
-        let find = |folder: Option<&str>, label: &str| find_debug_task(tasks.clone(), folder.map(Path::new), &json!(label)).and_then(|task| task.workspace_folder);
-        assert_eq!(find(Some("/b"), "build"), Some("/b".into()));
-        assert_eq!(find(Some("/a"), "build"), Some("/a".into()));
-        assert_eq!(find(Some("/c"), "build"), None, "another folder's task is not the session's");
-        assert_eq!(find(None, "build"), Some("/a".into()));
-        assert!(find(Some("/b"), "lint").is_some(), "a user task is every folder's");
-        assert!(find(Some("/b"), "gulp: test").is_some());
-        assert!(find(Some("/b"), "watch").is_some());
-        assert_eq!(find(Some("/a"), "watch"), None);
-    }
-
-    /// debugService.ts passes the launch's folder to the task runner: a launch of the second folder runs its own `build`.
+    /// debugService.ts passes the launch's folder to the task runner: a launch of the second folder runs its own `build`,
+    /// and that task its own `prepare`.
     #[gpui::test]
     fn a_launch_runs_the_pre_launch_task_of_its_folder(cx: &mut TestAppContext) {
         let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
@@ -361,7 +326,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         for folder in ["a", "b"] {
             std::fs::create_dir_all(dir.join(folder).join(".vscode")).unwrap();
-            std::fs::write(dir.join(folder).join(".vscode/tasks.json"), json!({ "version": "2.0.0", "tasks": [{ "label": "build", "type": "shell", "command": "true", "problemMatcher": [] }] }).to_string()).unwrap();
+            std::fs::write(dir.join(folder).join(".vscode/tasks.json"), json!({ "version": "2.0.0", "tasks": [{ "label": "prepare", "type": "shell", "command": "true", "problemMatcher": [] }, { "label": "build", "type": "shell", "command": "true", "dependsOn": "prepare", "problemMatcher": [] }] }).to_string()).unwrap();
             std::fs::write(dir.join(folder).join(".vscode/launch.json"), json!({ "version": "0.2.0", "configurations": [{ "type": "mock", "request": "launch", "name": "Launch", "preLaunchTask": "build" }] }).to_string()).unwrap();
         }
         let workspace_file = dir.join("w.code-workspace");
@@ -374,9 +339,12 @@ mod tests {
             drop(workbench.start_debugging(Some(dir.join("b")), json!("Launch"), json!({ "startedByUser": true }), DebugTasks::PreLaunch, window, cx));
         });
         cx.run_until_parked();
-        let folders: Vec<_> = workbench.read_with(cx, |workbench, _| workbench.running_tasks().into_iter().map(|task| task.workspace_folder).collect());
-        assert_eq!(folders, [Some(dir.join("b"))]);
-        end_task(&workbench, cx, 0);
+        // Its dependency first, of the same folder too.
+        for label in ["prepare", "build"] {
+            let running: Vec<_> = workbench.read_with(cx, |workbench, _| workbench.running_tasks().into_iter().map(|task| (task.label, task.workspace_folder)).collect());
+            assert_eq!(running, [(label.to_owned(), Some(dir.join("b")))]);
+            end_task(&workbench, cx, 0);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -444,7 +412,7 @@ mod tests {
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace), crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
         workbench.update_in(cx, |workbench, window, cx| {
             let configured = workbench.configured_tasks();
-            assert!(find_task(&configured, &json!("marker-task")).is_some(), "folder tasks.json is found in a .code-workspace");
+            assert!(super::super::task_service::find_task(&configured, &json!("marker-task")).is_some(), "folder tasks.json is found in a .code-workspace");
             // The test observes the workbench dialog queue, which native message boxes bypass.
             workbench.settings.lock().unwrap().update_value("window.dialogStyle", Some(&json!("custom")), config::service::Target::User, None, &[]).unwrap();
             workbench.tasks.matchers = crate::tasks::problem_matcher::Registry::new(&[]);
