@@ -231,7 +231,7 @@ impl OffscreenState {
             self.pinch_scale = None;
         }
         let scale = self.pinch_scale.unwrap_or(1.);
-        self.pinch_wheel = pinch_wheel_delta(scale, delta);
+        self.pinch_wheel = self.size.and_then(|(_, height)| pinch_wheel_delta(scale, delta, height));
         if self.pinch_wheel.is_some() {
             self.pinch_scale = Some(scale + delta);
         }
@@ -417,6 +417,7 @@ impl Offscreen {
             move |event| tracked.state.borrow_mut().pinch(event.phase, event.delta),
             move |event| {
                 let Some(y) = view.state.borrow_mut().pinch_wheel.take() else { return };
+                view.sync_control(event.modifiers);
                 view.send_scroll(event.position - origin, 0., y, gpui::Modifiers { control: true, ..event.modifiers });
             },
         );
@@ -1442,16 +1443,14 @@ fn is_own_connection(table: &str, client: SocketAddrV4, proxy_port: u16, uid: u3
     })
 }
 
-/// The page's wheel `deltaY` per GDK smooth scroll unit, measured with WebKitGTK 2.54 on Wayland (KDE, scale 1) and on
-/// X11 (Xvfb): 75 to 77 pixels.
-const PAGE_PIXELS_PER_GDK_UNIT: f64 = 76.;
-
 /// The GDK smooth delta of the Ctrl+wheel Chromium sends for a pinch that changes the gesture's scale from `scale`
 /// by `delta`: a wheel `deltaY` of `-100 * ln(ratio)` pixels (`touchpad_pinch_event_queue.cc`, the sign the DOM sees),
-/// which PDF.js turns back into the ratio (`Math.exp(-deltaY / 100)`).
-fn pinch_wheel_delta(scale: f32, delta: f32) -> Option<f64> {
+/// which PDF.js turns back into the ratio (`Math.exp(-deltaY / 100)`). `height` is the view's, in GTK pixels.
+fn pinch_wheel_delta(scale: f32, delta: f32, height: i32) -> Option<f64> {
+    // The page's `deltaY` per GDK smooth unit (WebKitGTK's `Scrollbar::pixelsPerLineStep`).
+    let page_pixels_per_unit = f64::from(height).powf(2. / 3.).trunc();
     let ratio = f64::from(scale + delta) / f64::from(scale);
-    (delta != 0. && ratio.is_finite() && ratio > 0.).then(|| -100. * ratio.ln() / PAGE_PIXELS_PER_GDK_UNIT)
+    (delta != 0. && ratio.is_finite() && ratio > 0.).then(|| -100. * ratio.ln() / page_pixels_per_unit)
 }
 
 /// gpui_platform_linux's `SCROLL_LINES`: the lines GPUI's X11 and Wayland backends scroll per wheel notch.
@@ -1478,14 +1477,17 @@ mod tests {
 
     use super::{GdkPointer, OffscreenState, Pointer, ProxyAuth, authorize_proxy_client, gdk_pointer, is_own_connection, proxy_credentials, read_image, unpremultiply_bgra};
 
-    /// A pinch reaches the page as Chromium's Ctrl+wheel: zooming in by 10% is a `deltaY` of -100 * ln 1.1.
+    /// A pinch reaches the page as Chromium's Ctrl+wheel: zooming in by 10% is a `deltaY` of -100 * ln 1.1, whatever the
+    /// view's height, which WebKitGTK scales a GDK unit by (44 pixels in a view 300 high, 106 in one 1100 high).
     #[test]
     fn a_pinch_is_a_wheel_delta_of_the_scale_s_log() {
-        let page_delta = |scale: f32, delta: f32| super::pinch_wheel_delta(scale, delta).map(|delta| delta * super::PAGE_PIXELS_PER_GDK_UNIT);
-        assert!((page_delta(1., 0.1).unwrap() - (-100. * 1.1_f64.ln())).abs() < 1e-4);
-        assert!((page_delta(2., -1.).unwrap() - (100. * 2_f64.ln())).abs() < 1e-4, "halving the scale zooms out");
-        assert_eq!(page_delta(1., 0.), None);
-        assert_eq!(page_delta(1., -1.), None);
+        for (height, page_pixels_per_unit) in [(300, 44.), (1100, 106.)] {
+            let page_delta = |scale: f32, delta: f32| super::pinch_wheel_delta(scale, delta, height).map(|delta| delta * page_pixels_per_unit);
+            assert!((page_delta(1., 0.1).unwrap() - (-100. * 1.1_f64.ln())).abs() < 1e-4, "height {height}");
+            assert!((page_delta(2., -1.).unwrap() - (100. * 2_f64.ln())).abs() < 1e-4, "halving the scale zooms out");
+            assert_eq!(page_delta(1., 0.), None);
+            assert_eq!(page_delta(1., -1.), None);
+        }
     }
 
     /// The view keeps the scale between updates, so the page redrawing in between changes nothing: 1 to 2 and back
@@ -1493,7 +1495,7 @@ mod tests {
     #[test]
     fn a_pinch_goes_on_from_the_scale_it_reached() {
         use gpui::TouchPhase;
-        let mut state = OffscreenState::default();
+        let mut state = OffscreenState { size: Some((800, 660)), ..OffscreenState::default() };
         let pinch = |state: &mut OffscreenState, phase, delta| {
             state.pinch(phase, delta);
             state.pinch_wheel.take()
