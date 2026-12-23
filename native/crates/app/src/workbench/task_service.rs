@@ -99,8 +99,19 @@ pub struct TaskService {
     /// process ends without an exit code; dropped when it ends with one.
     inactive_waiters: HashMap<String, Vec<oneshot::Sender<bool>>>,
     /// mainThreadTask.ts `_requestedExecutions`: the executions `$executeTask` asked for whose run has not settled, by
-    /// task id; true once `$terminateTask` asked to end one before it was active.
-    requested: HashMap<String, bool>,
+    /// task id, the last one asked for.
+    requested: HashMap<String, RequestedExecution>,
+    /// Counts the requested executions.
+    requested_runs: u64,
+}
+
+/// mainThreadTask.ts `IRequestedExecution`.
+struct RequestedExecution {
+    run: u64,
+    /// `Task::map_key` of the task once it is found, which tells it from another folder's of the same id.
+    key: Option<String>,
+    /// `$terminateTask` asked to end it before it was active.
+    terminate: bool,
 }
 
 /// `ITerminalData`: the `presentation.group` the terminal was created for and the `waitOnExit` of its last task.
@@ -110,6 +121,25 @@ struct TaskTerminal {
 }
 
 impl TaskService {
+    /// `_trackRequestedExecution`: the run to give `untrack_requested`.
+    fn track_requested(&mut self, id: &str, task: Option<&Task>) -> u64 {
+        self.requested_runs += 1;
+        self.requested.insert(id.to_owned(), RequestedExecution { run: self.requested_runs, key: task.map(Task::map_key), terminate: false });
+        self.requested_runs
+    }
+
+    /// `_untrackRequestedExecution`: a later execution of the same id stays.
+    fn untrack_requested(&mut self, id: &str, run: u64) {
+        if self.requested.get(id).is_some_and(|requested| requested.run == run) {
+            self.requested.remove(id);
+        }
+    }
+
+    /// Whether `$terminateTask` asked to end the execution of `task` before it was active.
+    fn stop_requested(&self, task: &Task) -> bool {
+        self.requested.get(&task.id).is_some_and(|requested| requested.terminate && requested.key.as_ref() == Some(&task.map_key()))
+    }
+
     /// `_createTerminal`: a `dedicated` task takes its own ended terminal back; a `shared` one its own idle terminal,
     /// else the latest idle one created for the same group.
     fn take_terminal_to_reuse(&mut self, key: &str, panel: u64, group: Option<&str>) -> Option<u32> {
@@ -271,22 +301,35 @@ impl Workbench {
                     let id = value["id"].as_str().unwrap_or_default().to_owned();
                     let task_type = value["type"].as_str().map(str::to_owned);
                     let fetched = self.fetch_tasks(task_type, cx);
+                    // `getTask` looks in the folder the handle names; a workspace file's or the user's tasks go by id.
+                    let folder = Some(&value["workspaceFolder"]).filter(|folder| folder.is_object()).map(|folder| PathBuf::from(crate::uri::json_fs_path(folder)));
+                    let folder = folder.filter(|folder| self.folder_paths().iter().flatten().any(|known| known == folder));
                     // Tracked before the task is found, since a termination can arrive meanwhile.
-                    if execute {
-                        self.tasks.requested.insert(id.clone(), false);
-                    }
+                    let requested = execute.then(|| self.tasks.track_requested(&id, None));
                     let (reply, receiver) = oneshot::channel();
                     cx.spawn_in(window, async move |workbench, cx| {
                         let tasks = fetched.await.unwrap_or_default();
-                        let Some(task) = tasks.into_iter().find(|task| task.id == id) else {
-                            let _ = workbench.update(cx, |workbench, _| workbench.tasks.requested.remove(&id));
+                        let untrack = |workbench: &mut Workbench| {
+                            if let Some(run) = requested {
+                                workbench.tasks.untrack_requested(&id, run);
+                            }
+                        };
+                        let Some(task) = tasks.into_iter().find(|task| task.id == id && (folder.is_none() || task.workspace_folder == folder)) else {
+                            let _ = workbench.update(cx, |workbench, _| untrack(workbench));
                             let _ = reply.send(Err(crate::commands::error_value("Task not found")));
                             return;
                         };
                         let _ = reply.send(Ok(json!({ "id": id, "task": task.to_dto() })));
-                        if execute && let Ok(ran) = workbench.update_in(cx, |workbench, window, cx| workbench.run_task(task, window, cx)) {
+                        let Some(run) = requested else { return };
+                        let ran = workbench.update_in(cx, |workbench, window, cx| {
+                            if let Some(requested) = workbench.tasks.requested.get_mut(&id).filter(|requested| requested.run == run) {
+                                requested.key = Some(task.map_key());
+                            }
+                            workbench.run_task(task, window, cx)
+                        });
+                        if let Ok(ran) = ran {
                             let _ = ran.await;
-                            let _ = workbench.update(cx, |workbench, _| workbench.tasks.requested.remove(&id));
+                            let _ = workbench.update(cx, |workbench, _| untrack(workbench));
                         }
                     })
                     .detach();
@@ -297,11 +340,11 @@ impl Workbench {
                 self.tasks.known.insert(task.id.clone(), task.clone());
                 if execute {
                     let id = task.id.clone();
-                    self.tasks.requested.insert(id.clone(), false);
+                    let run = self.tasks.track_requested(&id, Some(&task));
                     let ran = self.run_task(task, window, cx);
                     cx.spawn(async move |workbench, cx| {
                         let _ = ran.await;
-                        let _ = workbench.update(cx, |workbench, _| workbench.tasks.requested.remove(&id));
+                        let _ = workbench.update(cx, |workbench, _| workbench.tasks.untrack_requested(&id, run));
                     })
                     .detach();
                 }
@@ -316,17 +359,21 @@ impl Workbench {
             }
             "$terminateTask" => {
                 let id = arg(0).as_str().unwrap_or_default().to_owned();
-                let Some(terminal) = self.tasks.active.iter().find(|active| active.task.id == id).map(|active| active.terminal) else {
-                    // A task that has not started yet stops as soon as its terminal is attached.
-                    return match self.tasks.requested.get_mut(&id) {
-                        Some(terminate) => {
-                            *terminate = true;
-                            Outcome::done()
-                        }
-                        None => Outcome::error("Task to terminate not found"),
-                    };
+                let terminal = match self.tasks.requested.get_mut(&id) {
+                    Some(requested) => {
+                        let running = self.tasks.active.iter().rfind(|active| Some(active.task.map_key()) == requested.key).map(|active| active.terminal);
+                        // A task that has not started yet stops as soon as its terminal is attached.
+                        requested.terminate = running.is_none();
+                        running
+                    }
+                    None => match self.tasks.active.iter().find(|active| active.task.id == id) {
+                        Some(active) => Some(active.terminal),
+                        None => return Outcome::error("Task to terminate not found"),
+                    },
                 };
-                self.kill_terminal(terminal, window, cx);
+                if let Some(terminal) = terminal {
+                    self.kill_terminal(terminal, window, cx);
+                }
                 Outcome::done()
             }
             "$registerSupportedExecutions" => {
@@ -620,6 +667,11 @@ impl Workbench {
             if let Some(start_id) = start_id {
                 self.host.send("ExtHostTask", "$OnDidEndTask", vec![json!({ "id": task.id, "task": task.to_dto() }), json!(start_id)]);
             }
+            // `_setRequestedExecutionTask`: the instance the run selected is the one to end.
+            if self.tasks.stop_requested(&task) {
+                self.kill_terminal(self.tasks.active[newest].terminal, window, cx);
+                return;
+            }
             self.handle_instance_policy(&task, instances, window, cx);
             return;
         }
@@ -723,8 +775,7 @@ impl Workbench {
         }
         self.task_status_active(terminal, has_collector);
         // terminalTaskSystem.ts `_attachTerminal`: a termination requested before the terminal was attached.
-        let id = &self.tasks.active.last().expect("pushed above").task.id;
-        if self.tasks.requested.get(id) == Some(&true) {
+        if self.tasks.stop_requested(&self.tasks.active.last().expect("pushed above").task) {
             self.kill_terminal(terminal, window, cx);
         }
     }
@@ -1274,6 +1325,47 @@ mod tests {
         workbench.update_in(cx, |workbench, window, cx| drop(workbench.run_task_command(json!("b: build"), window, cx)));
         answer_tasks(&host, &[], &execution, cx);
         assert_eq!(running(cx), [("c: build".to_owned(), dir.join("c")), ("b: build".to_owned(), dir.join("b"))]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// mainThreadTask.ts `$executeTask` and `$terminateTask`: an extension's run is of the folder its handle names, and
+    /// its stop ends that run, not the other folder's of the same id, nor one the user starts meanwhile.
+    #[gpui::test]
+    fn an_extension_runs_and_stops_the_task_of_its_folder(cx: &mut gpui::TestAppContext) {
+        let (workbench, host, dir, cx) = two_folders_configure_one_task("handles", cx);
+        let execution = json!({ "customExecution": "customExecution" });
+        let fetched = workbench.update(cx, |workbench, cx| workbench.fetch_tasks(None, cx));
+        answer_tasks(&host, &[], &execution, cx);
+        let tasks = futures::executor::block_on(fetched).unwrap();
+        assert_eq!(tasks[0].id, tasks[1].id, "the host knows both by one id");
+        let request = |method: &str, value: Value, cx: &mut gpui::VisualTestContext| {
+            let request = ForwardedRequest { req: 1, proxy: "MainThreadTask", method: method.into(), args: vec![value] };
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_task_request(request, window, cx)));
+        };
+        let handle = |folder: &str| json!({ "id": tasks[0].id, "workspaceFolder": { "$mid": 1, "scheme": "file", "path": dir.join(folder) }, "type": "cppbuild" });
+        let running = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.running_tasks().into_iter().map(|task| task.label).collect::<Vec<_>>());
+
+        for folder in ["b", "c"] {
+            request("$executeTask", handle(folder), cx);
+            answer_tasks(&host, &[], &execution, cx);
+        }
+        assert_eq!(running(cx), ["b: build", "c: build"]);
+        request("$terminateTask", json!(tasks[0].id), cx);
+        cx.run_until_parked();
+        assert_eq!(running(cx), ["b: build"], "the last run asked for ends");
+        request("$terminateTask", json!(tasks[0].id), cx);
+        cx.run_until_parked();
+        assert!(running(cx).is_empty());
+
+        // Stopped while c is looked up; the user starts b before it is found.
+        request("$executeTask", handle("c"), cx);
+        request("$terminateTask", json!(tasks[0].id), cx);
+        let b = tasks.iter().find(|task| task.label == "b: build").unwrap().clone();
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.run_task(b, window, cx)));
+        assert_eq!(running(cx), ["b: build"]);
+        answer_tasks(&host, &[], &execution, cx);
+        assert_eq!(running(cx), ["b: build"], "c started and stopped");
+        assert!(workbench.read_with(cx, |workbench, _| workbench.tasks.requested.is_empty()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
