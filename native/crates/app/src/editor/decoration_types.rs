@@ -3,12 +3,16 @@
 //! `$trySetDecorations` / `$trySetDecorationsFast` set per text editor and type.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use serde_json::Value;
 
 use super::Position;
+use super::emoji_columns;
 use super::folding::tracked;
+use super::full_width_columns;
 use super::injected_text::{InjectedText, InjectionOwner};
+use super::minimap::is_full_width_character;
 
 /// A CSS value an extension gives: a string, or a `ThemeColor` id where a color goes.
 #[derive(Clone, Debug, PartialEq)]
@@ -294,6 +298,8 @@ pub struct DecorationStyle {
     pub font_weight: Option<String>,
     pub text_decoration: Option<String>,
     pub opacity: Option<f32>,
+    /// `display: none`: the range's text is not drawn and takes no room.
+    pub hides_text: bool,
     pub before: Option<Attachment>,
     pub after: Option<Attachment>,
     pub overview_ruler_color: Option<CssValue>,
@@ -342,6 +348,7 @@ impl DecorationStyle {
                     "font-weight" => set(&mut self.font_weight, value),
                     "color" => set(&mut self.color, value.map(CssValue::Css)),
                     "opacity" => set(&mut self.opacity, value.as_deref().and_then(opacity)),
+                    "display" => self.hides_text = value.as_deref() == Some("none"),
                     _ => {}
                 }
             }
@@ -693,6 +700,24 @@ impl ContentStyle {
         }
     }
 
+    /// The columns its text draws in, in typical half-width columns: one per char, but a grapheme cluster drawn wide
+    /// takes the width the UI thread measured for it, and the marks of a cluster take none of their own. The column
+    /// grid, and what it still clips, is port/notes.md "Decoration content width" (rscode#526).
+    fn text_columns(&self) -> f32 {
+        let text = self.text();
+        // ASCII labels need no grapheme segmentation.
+        if text.is_ascii() {
+            return text.len() as f32;
+        }
+        let mut columns = 0.;
+        let mut start = 0;
+        for end in icu_segmenter::GraphemeClusterSegmenter::new().segment_str(&text).skip(1) {
+            columns += cluster_columns(&text[start..end]);
+            start = end;
+        }
+        columns
+    }
+
     /// The box of its text in an editor font of `font_size` with chars `char_width` wide.
     pub fn layout(&self, font_size: f32, char_width: f32) -> ContentBox {
         let own_font_size = match self.font_size.map(|size| size.px(font_size, char_width, font_size)) {
@@ -711,11 +736,29 @@ impl ContentStyle {
         let width = match sized(self.width) {
             Some(width) if self.border_box => width.max(frame),
             Some(width) => width + frame,
-            None => self.text().chars().count() as f32 * own_char_width + frame,
+            None => self.text_columns() * own_char_width + frame,
         };
         ContentBox { margin_left: margin[3], margin_right: margin[1], width, height: sized(self.height), font_size: own_font_size, char_width: own_char_width, padding }
     }
 }
+
+/// The columns a grapheme cluster of a content text is drawn in: an emoji takes the emoji font's advance, an
+/// upstream full-width char (`strings.isFullWidthCharacter`) the editor font's full-width one, every other cluster
+/// one column, its combining marks and joiners drawing inside it.
+fn cluster_columns(cluster: &str) -> f32 {
+    let base = cluster.chars().next().expect("a grapheme has a char");
+    // An emoji variation selector anywhere in the cluster asks for emoji presentation (UTS #51), a keycap included.
+    if icu_properties::CodePointSetData::new::<icu_properties::props::EmojiPresentation>().contains(base) || cluster.contains(EMOJI_VARIATION_SELECTOR) {
+        return emoji_columns();
+    }
+    if is_full_width_character(base as u32) {
+        return full_width_columns();
+    }
+    1.
+}
+
+/// U+FE0F, the variation selector that asks for a char's emoji form.
+const EMOJI_VARIATION_SELECTOR: char = '\u{FE0F}';
 
 /// `box-shadow: inset 2px 0 #f00`: the offsets and the color of the first inset shadow.
 fn inset_shadow(css: &str) -> Option<(CssLength, CssLength, CssValue)> {
@@ -765,11 +808,13 @@ pub struct TextDecoration {
     pub hover_message: Vec<Value>,
     pub stickiness: Stickiness,
     pub is_whole_line: bool,
+    /// Its type's `DecorationStyle::hides_text`.
+    pub hides_text: bool,
 }
 
 impl TextDecoration {
     pub fn new(key: impl Into<String>, start: Position, end: Position) -> Self {
-        TextDecoration { key: key.into(), start, end, render_options: None, hover_message: Vec::new(), stickiness: Stickiness::default(), is_whole_line: false }
+        TextDecoration { key: key.into(), start, end, render_options: None, hover_message: Vec::new(), stickiness: Stickiness::default(), is_whole_line: false, hides_text: false }
     }
 
     /// Where `before` (`side == 0`) or `after` (`side == 1`) sits in the model: inlineDecorations.ts
@@ -882,7 +927,35 @@ pub(super) fn place_decoration_content(decorations: &[TextDecoration], lines: &[
     }
 }
 
+/// The char columns the decorations hide per model line, by position, overlapping ranges joined.
+pub(super) fn hidden_text(decorations: &[TextDecoration], lines: &[String]) -> Vec<(usize, Range<usize>)> {
+    let mut ranges = Vec::new();
+    for decoration in decorations.iter().filter(|decoration| decoration.hides_text) {
+        for line in decoration.start.line..=decoration.end.line {
+            let start = if line == decoration.start.line && !decoration.is_whole_line { decoration.start.column } else { 0 };
+            let end = if line == decoration.end.line && !decoration.is_whole_line { decoration.end.column } else { lines[line].chars().count() };
+            if start < end {
+                ranges.push((line, start..end));
+            }
+        }
+    }
+    ranges.sort_by_key(|(line, range)| (*line, range.start));
+    ranges.dedup_by(|(line, range), (last_line, last)| {
+        let joins = line == last_line && range.start <= last.end;
+        if joins {
+            last.end = last.end.max(range.end);
+        }
+        joins
+    });
+    ranges
+}
+
 impl super::OpenEditor {
+    /// Call after `text_decorations` or the text under them changed.
+    pub fn refresh_hidden_text(&mut self) {
+        self.hidden_text = hidden_text(&self.text_decorations, &self.model.borrow().document.lines);
+    }
+
     /// Sets the decorations of `key`, keeping the others'. The `before` and `after` injections name their decorations
     /// by index, so they follow the indices the others move to; `decorations` get no content: a built-in key has none,
     /// and a removed type passes none.
@@ -906,6 +979,7 @@ impl super::OpenEditor {
             .filter_map(|injection| Some(InjectedText { id: moved_to.get(injection.id / 2).copied().flatten()? * 2 + injection.id % 2, ..injection.clone() }))
             .collect();
         self.set_injected_text(InjectionOwner::DecorationContent, injections);
+        self.refresh_hidden_text();
     }
 
     pub(super) fn track_text_decorations(&mut self, start: Position, end: Position, new_end: Position) {
@@ -913,6 +987,7 @@ impl super::OpenEditor {
             decoration.track(start, end, new_end);
         }
         place_decoration_content(&self.text_decorations, &self.model.borrow().document.lines, &mut self.injected_text);
+        self.refresh_hidden_text();
     }
 }
 
@@ -1001,6 +1076,34 @@ mod tests {
         assert!(style.border_box);
         let content = style.layout(10., 6.);
         assert_eq!((content.margin_left, content.width), (30., 8. * 6. + 4. + 2.));
+    }
+
+    /// rscode#526: Dependi's `✅` and `❌ 4.19.0` were clipped on the right, the box counting an emoji as one
+    /// column; it is drawn in the columns the UI thread measured for an emoji, as a CJK char is in its own.
+    #[test]
+    fn an_emoji_content_text_takes_the_columns_it_is_drawn_in() {
+        // The measured widths, as `EditorMetrics::measure` sets them: an emoji of 2.5 half-width columns, a
+        // full-width char of 1.5, so a 6px grid draws them 15px and 9px wide.
+        crate::editor::set_emoji_columns(2.5);
+        crate::editor::set_full_width_columns(1.5);
+        let content = |text: &str| ContentStyle::resolve(DecorationType::new(&json!({ "after": { "contentText": text } }), 0).style(false).after.as_ref().unwrap().declarations.iter());
+        assert_eq!(content("\u{2705}").layout(10., 6.).width, 15.);
+        assert_eq!(content("\u{274C} 4.19.0").layout(10., 6.).width, 15. + 7. * 6.);
+        assert_eq!(content("🇺🇸🇩🇪").layout(10., 6.).width, 30.);
+        assert_eq!(content("🀄🃏🆎").layout(10., 6.).width, 45.);
+        // A cluster is drawn once: the variation selector of `⚠️`, the joiners and marks of a family, the skin tone
+        // of a hand, and the `1` of a keycap, add nothing of their own.
+        assert_eq!(content("\u{26A0}\u{FE0F}").layout(10., 6.).width, 15.);
+        assert_eq!(content("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}").layout(10., 6.).width, 15.);
+        assert_eq!(content("\u{1F44D}\u{1F3FD}").layout(10., 6.).width, 15.);
+        assert_eq!(content("1\u{FE0F}\u{20E3}").layout(10., 6.).width, 15.);
+        // A full-width char takes the editor font's full-width advance, as the editor's own text does.
+        assert_eq!(content("\u{732B}a").layout(10., 6.).width, 9. + 6.);
+        // A text dingbat stays one column wide, and plain text keeps the width it had.
+        assert_eq!(content("\u{2713} ok").layout(10., 6.).width, 4. * 6.);
+        assert_eq!(content("ab \u{2190}").layout(10., 6.).width, 4. * 6.);
+        crate::editor::set_emoji_columns(2.);
+        crate::editor::set_full_width_columns(2.);
     }
 
     /// The pseudo element exists when `getCSSTextForModelDecorationContentClassName` writes a `content`, so for an
