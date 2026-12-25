@@ -281,7 +281,7 @@ impl Workbench {
             },
             "$fetchTasks" => {
                 let filter_type = arg(0)["type"].as_str().map(str::to_owned);
-                let fetched = self.fetch_tasks(filter_type.clone(), cx);
+                let fetched = self.fetch_trusted_tasks(filter_type.clone(), window, cx);
                 let (reply, receiver) = oneshot::channel();
                 cx.background_executor()
                     .spawn(async move {
@@ -299,7 +299,7 @@ impl Workbench {
                 if value["id"].is_string() && !value["workspaceFolder"].is_null() {
                     let id = value["id"].as_str().unwrap_or_default().to_owned();
                     let task_type = value["type"].as_str().map(str::to_owned);
-                    let fetched = self.fetch_tasks(task_type, cx);
+                    let fetched = self.fetch_trusted_tasks(task_type, window, cx);
                     // `getTask` looks in the folder the handle names; a workspace file's or the user's tasks go by id.
                     let folder = Some(&value["workspaceFolder"]).filter(|folder| folder.is_object()).map(|folder| PathBuf::from(crate::uri::json_fs_path(folder)));
                     let folder = folder.filter(|folder| self.folder_paths().iter().flatten().any(|known| known == folder));
@@ -412,6 +412,21 @@ impl Workbench {
     /// The workspace folders' paths, `None` for one of another scheme.
     fn folder_paths(&self) -> Vec<Option<PathBuf>> {
         self.workspace().map(|workspace| workspace.folders.iter().map(|folder| folder.local_path().map(Path::to_path_buf)).collect()).unwrap_or_default()
+    }
+
+    /// abstractTaskService.ts `getTask` and `tasks` ask for workspace trust first (`_trust`): refused, there are no tasks.
+    pub(super) fn fetch_trusted_tasks(&mut self, task_type: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Fetched {
+        let (reply, receiver) = oneshot::channel();
+        drop(self.with_task_trust(window, cx, move |workbench, _, cx| {
+            let fetched = workbench.fetch_tasks(task_type, cx);
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = reply.send(fetched.await.unwrap_or_default());
+                })
+                .detach();
+            Outcome::done()
+        }));
+        receiver
     }
 
     /// `getWorkspaceTasks` then the providers (`_getGroupedTasks`): tasks.json of each folder, the provided tasks
@@ -589,9 +604,17 @@ impl Workbench {
         self.run_requested_task(task, None, window, cx)
     }
 
-    /// `run` with the `$executeTask` it is for (`onDidSelectInstance`).
+    /// `run` with the `$executeTask` it is for (`onDidSelectInstance`); without workspace trust (`_trust`) nothing runs.
     fn run_requested_task(&mut self, task: Task, requested: Option<RequestedExecution>, window: &mut Window, cx: &mut Context<Self>) -> oneshot::Receiver<Option<i32>> {
         let (reply, receiver) = oneshot::channel();
+        drop(self.with_task_trust(window, cx, move |workbench, window, cx| {
+            workbench.run_trusted_task(task, requested, reply, window, cx);
+            Outcome::done()
+        }));
+        receiver
+    }
+
+    fn run_trusted_task(&mut self, task: Task, requested: Option<RequestedExecution>, reply: oneshot::Sender<Option<i32>>, window: &mut Window, cx: &mut Context<Self>) {
         // `CustomExecutionAccepted` (`reserveCustomExecution`): the host keeps a custom execution's callback from
         // the moment the run is accepted, before its dependencies, until `$OnDidEndTask` with the start id.
         let custom = task.execution.as_ref().is_some_and(|execution| execution["customExecution"] == "customExecution");
@@ -600,8 +623,7 @@ impl Workbench {
             self.host.send("ExtHostTask", "$onWillStartTask", vec![json!(task.id), json!(start_id)]);
         }
         if task.depends_on.is_empty() {
-            self.start_task(task, requested, start_id, reply, window, cx);
-            return receiver;
+            return self.start_task(task, requested, start_id, reply, window, cx);
         }
         let fetched = self.fetch_tasks(None, cx);
         cx.spawn_in(window, async move |workbench, cx| {
@@ -620,7 +642,6 @@ impl Workbench {
             let _ = workbench.update_in(cx, |workbench, window, cx| workbench.start_task(task, requested, start_id, reply, window, cx));
         })
         .detach();
-        receiver
     }
 
     /// `_executeCommand`: the task's `${command:...}` and `${input:...}` are asked for first (`_acquireInput`), then it
@@ -1438,6 +1459,51 @@ mod tests {
         assert_eq!(terminals(cx), [before[0], before[2]], "the extension's instance ends");
         workbench.update(cx, |workbench, _| workbench.tasks.untrack_requested(&twice.id, &requested));
         assert!(workbench.read_with(cx, |workbench, _| workbench.tasks.requested.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// abstractTaskService.ts `_trust`: in Restricted Mode no provider sees a tasks.json entry and no extension runs one
+    /// until the user trusts the workspace.
+    #[gpui::test]
+    fn an_extension_lists_and_runs_tasks_in_a_trusted_workspace_only(cx: &mut gpui::TestAppContext) {
+        use crate::workspace_trust::{Startup, WorkspaceTrust};
+        let (workbench, host, dir, cx) = two_folders_configure_one_task("trust", cx);
+        let execution = json!({ "customExecution": "customExecution" });
+        let fetched = workbench.update(cx, |workbench, cx| workbench.fetch_tasks(None, cx));
+        answer_tasks(&host, &[], &execution, cx);
+        let id = futures::executor::block_on(fetched).unwrap()[0].id.clone();
+        workbench.update(cx, |workbench, _| {
+            let workspace = workbench.workspace().cloned();
+            let startup = Startup { enabled: true, workspace: workspace.as_ref(), empty_window_trusted: false, workspace_storage: &mut workbench.workspace_storage.lock().unwrap(), user_data: Path::new("") };
+            let trust = WorkspaceTrust::new(std::sync::Arc::new(std::sync::Mutex::new(storage::Storage::in_memory())), startup);
+            workbench.workspace_trust = trust;
+        });
+        let handle = json!({ "id": id, "workspaceFolder": { "$mid": 1, "scheme": "file", "path": dir.join("c") }, "type": "cppbuild" });
+        for (trusted, listed) in [(false, 0), (true, 2)] {
+            // A task of the extension's own, which the host sends whole.
+            let own = ForwardedRequest { req: 1, proxy: "MainThreadTask", method: "$executeTask".into(), args: vec![cppbuild_task(&json!("own"), None, execution.clone())] };
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_task_request(own, window, cx)));
+            let mut answers = Vec::new();
+            for (method, value) in [("$fetchTasks", Value::Null), ("$executeTask", handle.clone())] {
+                let request = ForwardedRequest { req: 1, proxy: "MainThreadTask", method: method.into(), args: vec![value] };
+                let Outcome::Pending(answer) = workbench.update_in(cx, |workbench, window, cx| workbench.handle_task_request(request, window, cx)) else { panic!("{method} waits for the answer") };
+                answers.push(answer);
+            }
+            assert!(answer_tasks(&host, &[], &execution, cx).is_empty(), "no provider is asked before the user answers");
+            workbench.update(cx, |workbench, _| {
+                workbench.workspace_trust.set_workspace_trust(trusted, &mut workbench.workspace_storage.lock().unwrap(), false).unwrap();
+                for request in workbench.workspace_trust.requests.drain(..) {
+                    let _ = request.send(Ok(if trusted { json!(true) } else { Value::Null }));
+                }
+            });
+            assert_eq!(answer_tasks(&host, &[], &execution, cx).is_empty(), !trusted);
+            let mut answers = answers.into_iter().map(|answer| futures::executor::block_on(answer).unwrap());
+            assert_eq!(answers.next().unwrap().unwrap().as_array().unwrap().len(), listed);
+            assert_eq!(answers.next().unwrap().is_ok(), trusted);
+            let running = workbench.read_with(cx, |workbench, _| workbench.running_tasks().into_iter().map(|task| task.label).collect::<Vec<_>>());
+            assert_eq!(running, if trusted { vec!["C/C++: cpp: build", "c: build"] } else { vec![] });
+            assert_eq!(workbench.read_with(cx, |workbench, _| workbench.tasks.requested.is_empty()), !trusted);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
