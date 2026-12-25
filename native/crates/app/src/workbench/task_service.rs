@@ -299,10 +299,14 @@ impl Workbench {
                 if value["id"].is_string() && !value["workspaceFolder"].is_null() {
                     let id = value["id"].as_str().unwrap_or_default().to_owned();
                     let task_type = value["type"].as_str().map(str::to_owned);
+                    // `getWorkspace`: the folder the handle names must be open; tasks of the workspace file, of the user or of a
+                    // folder of another scheme go by id.
+                    let folder = Some(&value["workspaceFolder"]).filter(|folder| folder["scheme"] == "file").map(|folder| PathBuf::from(crate::uri::json_fs_path(folder)));
+                    let folder = folder.filter(|folder| self.workspace().and_then(|workspace| workspace.file.as_ref()) != Some(folder));
+                    if folder.is_some() && !self.folder_paths().contains(&folder) {
+                        return Outcome::error("No workspace folder");
+                    }
                     let fetched = self.fetch_trusted_tasks(task_type, window, cx);
-                    // `getTask` looks in the folder the handle names; a workspace file's or the user's tasks go by id.
-                    let folder = Some(&value["workspaceFolder"]).filter(|folder| folder.is_object()).map(|folder| PathBuf::from(crate::uri::json_fs_path(folder)));
-                    let folder = folder.filter(|folder| self.folder_paths().iter().flatten().any(|known| known == folder));
                     // Tracked before the task is found, since a termination can arrive meanwhile.
                     let requested = execute.then(|| self.tasks.track_requested(&id));
                     let (reply, receiver) = oneshot::channel();
@@ -678,7 +682,7 @@ impl Workbench {
         // `run`: past `runOptions.instanceLimit` (1 by default) the task does not start again; the caller waits for the
         // newest instance and `_handleInstancePolicy` applies.
         let instances: Vec<usize> = (0..self.tasks.active.len()).filter(|&index| self.tasks.active[index].task.map_key() == task.map_key()).collect();
-        let limit = task.run_options["instanceLimit"].as_u64().unwrap_or(1) as usize;
+        let limit = task.run_options["instanceLimit"].as_u64().unwrap_or(1).max(1) as usize;
         if task.execution.is_some() && instances.len() >= limit {
             let newest = *instances.last().expect("the limit is at least one instance");
             self.tasks.active[newest].waiters.push(reply);
@@ -1396,6 +1400,18 @@ mod tests {
         };
         let handle = |folder: &str| json!({ "id": tasks[0].id, "workspaceFolder": { "$mid": 1, "scheme": "file", "path": dir.join(folder) }, "type": "cppbuild" });
         let running = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.running_tasks().into_iter().map(|task| task.label).collect::<Vec<_>>());
+
+        // A folder that is not open has no tasks, though another has one of the id.
+        let gone = ForwardedRequest { req: 1, proxy: "MainThreadTask", method: "$executeTask".into(), args: vec![handle("gone")] };
+        assert!(matches!(workbench.update_in(cx, |workbench, window, cx| workbench.handle_task_request(gone, window, cx)), Outcome::Ready(Err(_))));
+
+        // taskConfiguration.ts `fromConfiguration`: an `instanceLimit` of 0 is 1.
+        let mut none = tasks[0].clone();
+        none.run_options = json!({ "instanceLimit": 0 });
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.run_task(none, window, cx)));
+        assert_eq!(running(cx), [tasks[0].label.as_str()]);
+        request("$terminateTask", json!(tasks[0].id), cx);
+        cx.run_until_parked();
 
         for folder in ["b", "c"] {
             request("$executeTask", handle(folder), cx);
