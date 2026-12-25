@@ -142,9 +142,9 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
     if no_task(task_id) {
         return Ok(None);
     }
-    let (configured, fetched) = on_workbench(this, cx, |workbench, window, cx| (workbench.configured_tasks(), workbench.fetch_trusted_tasks(None, window, cx)))?;
+    let fetched = on_workbench(this, cx, |workbench, window, cx| workbench.fetch_trusted_tasks(None, window, cx))?;
     let tasks = fetched.await.unwrap_or_default();
-    let Some(task) = find_folder_task(tasks, &configured, folder, task_id) else {
+    let Some(task) = find_folder_task(&tasks, folder, task_id) else {
         return Err(match task_id.as_str() {
             Some(name) => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugTaskRunner#DebugTaskNotFoundWithTaskId", "Could not find the task '{0}'.", &[name]),
             None => crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugTaskRunner#DebugTaskNotFound"), "Could not find the specified task.").into_owned(),
@@ -312,7 +312,7 @@ mod tests {
     }
 
     /// debugService.ts passes the launch's folder to the task runner: a launch of the second folder runs its own `build`,
-    /// and that task its own `prepare`.
+    /// and that task its own `prepare`; `only-a`, which the first folder alone has, is named in the Tasks output.
     #[gpui::test]
     fn a_launch_runs_the_pre_launch_task_of_its_folder(cx: &mut TestAppContext) {
         let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
@@ -322,7 +322,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         for folder in ["a", "b"] {
             std::fs::create_dir_all(dir.join(folder).join(".vscode")).unwrap();
-            std::fs::write(dir.join(folder).join(".vscode/tasks.json"), json!({ "version": "2.0.0", "tasks": [{ "label": "prepare", "type": "shell", "command": "true", "problemMatcher": [] }, { "label": "build", "type": "shell", "command": "true", "dependsOn": "prepare", "problemMatcher": [] }] }).to_string()).unwrap();
+            let task = |label: &str, depends_on: Value| json!({ "label": label, "type": "shell", "command": "true", "dependsOn": depends_on, "problemMatcher": [] });
+            let mut tasks = vec![task("prepare", json!([])), task("build", json!(["only-a", "prepare"]))];
+            if folder == "a" {
+                tasks.push(task("only-a", json!([])));
+            }
+            std::fs::write(dir.join(folder).join(".vscode/tasks.json"), json!({ "version": "2.0.0", "tasks": tasks }).to_string()).unwrap();
             std::fs::write(dir.join(folder).join(".vscode/launch.json"), json!({ "version": "0.2.0", "configurations": [{ "type": "mock", "request": "launch", "name": "Launch", "preLaunchTask": "build" }] }).to_string()).unwrap();
         }
         let workspace_file = dir.join("w.code-workspace");
@@ -332,9 +337,12 @@ mod tests {
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace), crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
         workbench.update_in(cx, |workbench, window, cx| {
             workbench.tasks.matchers = crate::tasks::problem_matcher::Registry::new(&[]);
+            workbench.register_window_log(dir.join("renderer.log"));
             drop(workbench.start_debugging(Some(dir.join("b")), json!("Launch"), json!({ "startedByUser": true }), DebugTasks::PreLaunch, window, cx));
         });
         cx.run_until_parked();
+        let output = workbench.read_with(cx, |workbench, _| std::fs::read_to_string(&workbench.output.channel("tasks").unwrap().file).unwrap());
+        assert_eq!(output, format!("Couldn't resolve dependent task 'only-a' in workspace folder '{}'\n", crate::debug::uri_string(&exthost::scan::file_uri(&dir.join("b")))));
         // Its dependency first, of the same folder too.
         for label in ["prepare", "build"] {
             let running: Vec<_> = workbench.read_with(cx, |workbench, _| workbench.running_tasks().into_iter().map(|task| (task.label, task.workspace_folder)).collect());
